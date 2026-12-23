@@ -67,6 +67,7 @@ class MahjongChunkIterableDataset:
         desync_abort_ratio: float = 0.01,
         min_games_for_abort: int = 10,
         num_workers: int = 0,
+        decode_batch_games: int = 32,
     ) -> None:
         self.parquet_paths = [Path(p) for p in parquet_paths]
         self.exclude_game_ids = set(exclude_game_ids or ())
@@ -80,6 +81,7 @@ class MahjongChunkIterableDataset:
         self.desync_abort_ratio = float(desync_abort_ratio)
         self.min_games_for_abort = int(min_games_for_abort)
         self.num_workers = int(num_workers)
+        self.decode_batch_games = max(1, int(decode_batch_games))
 
         self.total_games_seen = 0
         self.total_desync_games = 0
@@ -115,8 +117,15 @@ class MahjongChunkIterableDataset:
         self._check_circuit_breaker()
         return samples
 
-    def iter_chunks(self) -> Iterator[tuple[int, int, list[TrainingSample]]]:
-        """依次产出 (shard_idx, chunk_idx, samples)。"""
+    def _iter_decoded_chunk(self, games: list[tuple[str, str]]) -> Iterator[TrainingSample]:
+        """按小批次懒解码微块内的对局，避免把整个微块（数 GB）同时驻留内存。"""
+        step = self.decode_batch_games
+        for start in range(0, len(games), step):
+            sub_games = games[start : start + step]
+            yield from self._decode_chunk(sub_games)
+
+    def iter_chunks(self) -> Iterator[tuple[int, int, Iterator[TrainingSample]]]:
+        """依次产出 (shard_idx, chunk_idx, sample_iter)。"""
         seen_fps: set[str] = set(self.exclude_fingerprints)
         start_shard, start_chunk_idx = self.start_chunk
         accepted_games = 0
@@ -169,24 +178,25 @@ class MahjongChunkIterableDataset:
                             buffer_games.clear()
                             chunk_idx += 1
                             continue
-                        samples = self._decode_chunk(buffer_games)
+                        chunk_games = list(buffer_games)
                         buffer_games.clear()
-                        yield shard_idx, chunk_idx, samples
+                        yield shard_idx, chunk_idx, self._iter_decoded_chunk(chunk_games)
                         chunk_idx += 1
 
                     if self.max_games is not None and accepted_games >= self.max_games:
                         if buffer_games and not (
                             shard_idx == start_shard and chunk_idx < start_chunk_idx
                         ):
-                            samples = self._decode_chunk(buffer_games)
+                            chunk_games = list(buffer_games)
                             buffer_games.clear()
-                            yield shard_idx, chunk_idx, samples
+                            yield shard_idx, chunk_idx, self._iter_decoded_chunk(chunk_games)
                         return
 
             if buffer_games:
                 if not (shard_idx == start_shard and chunk_idx < start_chunk_idx):
-                    samples = self._decode_chunk(buffer_games)
-                    yield shard_idx, chunk_idx, samples
+                    chunk_games = list(buffer_games)
+                    buffer_games.clear()
+                    yield shard_idx, chunk_idx, self._iter_decoded_chunk(chunk_games)
 
 
 class RingShuffleDataLoader:
@@ -232,60 +242,47 @@ class RingShuffleDataLoader:
         )
 
     def __iter__(self) -> Iterator[MiniBatch]:
-        for shard_idx, chunk_idx, samples in self.dataset.iter_chunks():
+        buf_cap = max(self.buffer_size, 1)
+        for shard_idx, chunk_idx, sample_iter in self.dataset.iter_chunks():
             next_cursor = (shard_idx, chunk_idx + 1)
-            if not samples:
+            rng = random.Random(self.seed + shard_idx * 100003 + chunk_idx)
+            ring: list[TrainingSample] = []
+            chosen_items: list[TrainingSample] = []
+
+            # 流式消耗样本：每放入一条新样本前先随机弹出旧样本，绝不覆写丢弃末尾样本
+            for sample in sample_iter:
+                if len(ring) < buf_cap:
+                    ring.append(sample)
+                    continue
+                pos = rng.randrange(len(ring))
+                chosen_items.append(ring[pos])
+                ring[pos] = sample
+                if len(chosen_items) >= self.batch_size:
+                    yield self._pack_batch(
+                        chosen_items,
+                        chunk_complete=False,
+                        cursor=self._completed_cursor,
+                    )
+                    chosen_items = []
+
+            # 微块无有效样本时直接推进游标
+            if not chosen_items and not ring:
                 self._completed_cursor = next_cursor
                 continue
 
-            rng = random.Random(self.seed + shard_idx * 100003 + chunk_idx)
-            # 先填满单一环形缓冲区，再随机抽换产出批次；微块尾端全部排空后再标记完成
-            ring: list[TrainingSample] = []
-            idx = 0
-            n_total = len(samples)
-
-            while idx < n_total and len(ring) < self.buffer_size:
-                ring.append(samples[idx])
-                idx += 1
-
-            while idx < n_total:
-                if len(ring) < self.batch_size:
-                    ring.append(samples[idx])
-                    idx += 1
-                    continue
-                chosen_items: list[TrainingSample] = []
-                for _ in range(self.batch_size):
-                    pos = rng.randrange(len(ring))
-                    chosen_items.append(ring[pos])
-                    ring[pos] = samples[idx]
-                    idx += 1
-                    if idx >= n_total:
-                        # 数据源耗尽，将末尾元素换入空位缩减缓冲区
-                        ring[pos] = ring[-1]
-                        ring.pop()
-                        break
-                if chosen_items:
-                    # 只有当缓冲区同时完全清空时才标记 chunk_complete
-                    is_done = idx >= n_total and len(ring) == 0
-                    if is_done:
-                        self._completed_cursor = next_cursor
-                    yield self._pack_batch(
-                        chosen_items,
-                        chunk_complete=is_done,
-                        cursor=next_cursor if is_done else self._completed_cursor,
-                    )
-
-            # 排空环形缓冲区内所有剩余样本（保证零漏样）
+            # 流耗尽后将已选缓冲与剩余环形缓冲区完整合并排空，最后一批才标记 chunk_complete
             rng.shuffle(ring)
-            while ring:
-                take = min(self.batch_size, len(ring))
-                batch_items = ring[:take]
-                ring = ring[take:]
-                is_done = len(ring) == 0
+            pending = chosen_items + ring
+            chosen_items = []
+            ring.clear()
+            n_pending = len(pending)
+            for start in range(0, n_pending, self.batch_size):
+                end = min(start + self.batch_size, n_pending)
+                is_done = end == n_pending
                 if is_done:
                     self._completed_cursor = next_cursor
                 yield self._pack_batch(
-                    batch_items,
+                    pending[start:end],
                     chunk_complete=is_done,
                     cursor=next_cursor if is_done else self._completed_cursor,
                 )

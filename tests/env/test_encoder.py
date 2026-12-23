@@ -358,3 +358,65 @@ def test_anti_leakage_mutating_future_wall_and_opponent_hands() -> None:
     mut_feat, mut_mask = _capture_first_mid_decision(mutated)
     assert np.array_equal(orig_mask, mut_mask)
     assert np.array_equal(orig_feat, mut_feat)
+
+
+def test_called_tiles_not_double_counted_in_unseen_remaining() -> None:
+    """被吃/碰/大明杠鸣走的弃牌在未见余量平面（ch 10）中只计入一次，且保留完整牌河历史。"""
+    # 构造手牌与宝牌均不包含 5m(4)、3p(11)、7s(24) 的干净视角，便于直接核对剩余张数
+    start_ev = {
+        "type": "start_kyoku",
+        "bakaze": "E",
+        "dora_marker": "1m",
+        "kyoku": 1,
+        "honba": 0,
+        "kyotaku": 0,
+        "oya": 0,
+        "scores": [25000, 25000, 25000, 25000],
+        "tehais": [
+            ["1m", "2m", "3m", "4m", "6m", "7m", "8m", "9m", "1p", "2p", "4p", "5p", "6p"],
+            ["?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?"],
+            ["?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?"],
+            ["?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?"],
+        ],
+    }
+    from riichienv import convert as cvt
+
+    ap_env = RiichiEnv(game_mode="4p-red-half", rule=GameRule.default_tenhou())
+    ap_env.apply_event({"type": "start_game"})
+    ap_env.apply_event(start_ev)
+    state = IncrementalBoardState()
+    events = [
+        start_ev,
+        {"type": "dahai", "actor": 0, "pai": "5m", "tsumogiri": False},
+        {"type": "pon", "actor": 2, "target": 0, "pai": "5m", "consumed": ["5m", "5m"]},
+        {"type": "dahai", "actor": 0, "pai": "3p", "tsumogiri": False},
+        {"type": "chi", "actor": 1, "target": 0, "pai": "3p", "consumed": ["2p", "4p"]},
+        {"type": "dahai", "actor": 0, "pai": "7s", "tsumogiri": False},
+        {
+            "type": "daiminkan",
+            "actor": 3,
+            "target": 0,
+            "pai": "7s",
+            "consumed": ["7s", "7s", "7s"],
+        },
+    ]
+    for ev in events:
+        state.apply_event(ev)
+
+    assert state.players[0].river_counts[4] == 1   # 5m 牌河历史保留
+    assert state.players[2].meld_counts[4] == 3    # 5m 碰副露保留
+    assert state.called_from_river_counts[4] == 1
+    assert state.called_from_river_counts[11] == 1
+    assert state.called_from_river_counts[24] == 1
+
+    # 直接通过 RiichiEnv.apply_event 构建干净手牌观测（hand/dora 均不含 5m/3p/7s）
+    clean_hand = cvt.mjai_to_tid_list(start_ev["tehais"][0])
+    ap_env.apply_event({"type": "tsumo", "actor": 0, "pai": "9p"})
+    clean_obs = ap_env.get_observation(0)
+    assert all((t // 4) not in (4, 11, 24) for t in list(clean_obs.hand) + clean_hand)
+    assert all((t // 4) not in (4, 11, 24) for t in clean_obs.dora_indicators)
+
+    feat = SpatialFeatureEncoder().encode(state, clean_obs, dtype=np.float32)
+    assert np.isclose(feat[10, 4], 1.0 / 4.0)   # 5m: 4 - (1 + 3 - 1) = 1
+    assert np.isclose(feat[10, 11], 3.0 / 4.0)  # 3p: 4 - (1 + 1 - 1) = 3
+    assert np.isclose(feat[10, 24], 0.0)        # 7s: 4 - (1 + 4 - 1) = 0

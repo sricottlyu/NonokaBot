@@ -11,7 +11,8 @@ import time
 from typing import Any
 
 import torch
-import torch.nn.functional as F
+
+from nonoka_bot.training.trainer import configure_amp, train_single_step
 
 
 def run_throughput_benchmark(
@@ -22,10 +23,13 @@ def run_throughput_benchmark(
     duration_sec: float = 60.0,
     target_samples: int = 100_000_000,
     max_grad_norm: float = 1.0,
+    precision: str = "fp32",
+    value_weight: float = 0.25,
 ) -> dict[str, float]:
-    """运行限时端到端基准测试并返回吞吐与预计耗时指标。"""
+    """运行限时端到端基准测试（复用正式训练 AMP 单步更新）并返回吞吐指标。"""
     model.to(device)
     model.train()
+    amp_enabled, amp_dtype, scaler = configure_amp(device, precision)
 
     data_time = 0.0
     train_time = 0.0
@@ -48,25 +52,24 @@ def run_throughput_benchmark(
         td1 = time.perf_counter()
         data_time += td1 - td0
 
-        x = batch.features.to(device=device, dtype=torch.float32, non_blocking=True)
-        mask = batch.legal_mask.to(device=device, non_blocking=True)
-        y_act = batch.target_action.to(device=device, non_blocking=True)
-        y_rank = batch.final_rank.to(device=device, non_blocking=True)
-
         tg0 = time.perf_counter()
-        optimizer.zero_grad(set_to_none=True)
-        policy_logits, value_logits = model(x, mask)
-        masked = policy_logits.float().masked_fill(~mask, -1e9)
-        loss = F.cross_entropy(masked, y_act) + 0.25 * F.cross_entropy(value_logits.float(), y_rank)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-        optimizer.step()
+        train_single_step(
+            model,
+            optimizer,
+            batch,
+            device,
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
+            scaler=scaler,
+            value_weight=value_weight,
+            max_grad_norm=max_grad_norm,
+        )
         if device.type == "cuda":
             torch.cuda.synchronize()
         tg1 = time.perf_counter()
         train_time += tg1 - tg0
 
-        total_samples += int(x.shape[0])
+        total_samples += int(batch.features.shape[0])
         steps += 1
 
     wall = max(data_time + train_time, 1e-6)

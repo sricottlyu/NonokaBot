@@ -57,15 +57,60 @@ def compute_deal_fingerprint(events_str: str) -> str:
     return hashlib.blake2b(encoded, digest_size=16).hexdigest()
 
 
+def compute_manifest_id(val_fps: Sequence[str], test_fps: Sequence[str]) -> str:
+    """根据验证集与测试集指纹集合计算稳定的清单标识（用于续训一致性校验）。"""
+    payload = {
+        "val": sorted(str(fp) for fp in val_fps),
+        "test": sorted(str(fp) for fp in test_fps),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.blake2b(encoded, digest_size=8).hexdigest()
+
+
+def load_manifest_id(manifest_dir: Path) -> str:
+    """读取冻结划分目录的 manifest_id；若旧清单缺少该字段则按指纹现场计算。"""
+    val_path = manifest_dir / "val_manifest.json"
+    test_path = manifest_dir / "test_manifest.json"
+    if not val_path.exists() or not test_path.exists():
+        return ""
+    val_data = json.loads(val_path.read_text(encoding="utf-8"))
+    test_data = json.loads(test_path.read_text(encoding="utf-8"))
+    existing = str(val_data.get("manifest_id", ""))
+    if existing and existing == str(test_data.get("manifest_id", "")):
+        return existing
+    return compute_manifest_id(
+        val_data.get("fingerprints", []),
+        test_data.get("fingerprints", []),
+    )
+
+
 def build_split_manifests(
     parquet_paths: Sequence[Path],
     output_dir: Path,
     val_count: int = 3000,
     test_count: int = 3000,
     seed: int = 2026,
+    overwrite: bool = False,
 ) -> dict[str, Path]:
-    """流式扫描 Parquet 分片，严格按 deal_fingerprint 分组去重并冻结 val/test 清单。"""
+    """流式扫描 Parquet 分片，严格按 deal_fingerprint 分组去重并冻结 val/test 清单。
+
+    默认 overwrite=False：若目标目录已存在有效的冻结划分清单，直接校验并复用，
+    避免扩充训练分片时意外重抽并覆盖验证/测试集。
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
+    val_path = output_dir / "val_manifest.json"
+    test_path = output_dir / "test_manifest.json"
+    summary_path = output_dir / "manifest_summary.json"
+
+    if not overwrite and val_path.exists() and test_path.exists():
+        val_data = json.loads(val_path.read_text(encoding="utf-8"))
+        test_data = json.loads(test_path.read_text(encoding="utf-8"))
+        val_set = set(str(fp) for fp in val_data.get("fingerprints", []))
+        test_set = set(str(fp) for fp in test_data.get("fingerprints", []))
+        if not val_set.isdisjoint(test_set):
+            raise ValueError("已存在的验证集与测试集清单指纹存在交集，请检查或强制重建")
+        _ = load_manifest_id(output_dir)
+        return {"val": val_path, "test": test_path, "summary": summary_path}
     # 映射: fingerprint -> 首个保留的 game_id（代表该指纹组）
     fp_to_game_id: dict[str, str] = {}
     all_rows = 0
@@ -124,11 +169,13 @@ def build_split_manifests(
     val_path = output_dir / "val_manifest.json"
     test_path = output_dir / "test_manifest.json"
     summary_path = output_dir / "manifest_summary.json"
+    manifest_id = compute_manifest_id(val_fps, test_fps)
 
     val_path.write_text(
         json.dumps(
             {
                 "split": "val",
+                "manifest_id": manifest_id,
                 "seed": seed,
                 "fingerprints": val_fps,
                 "game_ids": [fp_to_game_id[fp] for fp in val_fps],
@@ -141,6 +188,7 @@ def build_split_manifests(
         json.dumps(
             {
                 "split": "test",
+                "manifest_id": manifest_id,
                 "seed": seed,
                 "fingerprints": test_fps,
                 "game_ids": [fp_to_game_id[fp] for fp in test_fps],
@@ -152,6 +200,7 @@ def build_split_manifests(
     summary_path.write_text(
         json.dumps(
             {
+                "manifest_id": manifest_id,
                 "total_rows_scanned": all_rows,
                 "invalid_rows_dropped": invalid_rows,
                 "duplicate_rows_dropped": duplicate_rows,

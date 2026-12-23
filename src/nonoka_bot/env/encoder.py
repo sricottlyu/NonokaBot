@@ -154,6 +154,9 @@ class SpatialFeatureEncoder:
             if ps.open_meld_count == 0:
                 buf[m_base + 11, :] = 1.0
 
+        # 扣除已被吃/碰/大明杠从牌河鸣走的牌，避免在牌河与副露中重复计数
+        seen_counts -= np.asarray(state.called_from_river_counts, dtype=np.float32)
+
         # 回填未见余量平面（10）
         buf[10] = np.clip((4.0 - seen_counts) / 4.0, 0.0, 1.0)
 

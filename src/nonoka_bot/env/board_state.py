@@ -85,6 +85,8 @@ class IncrementalBoardState:
         self.dora_indicators: list[int] = []  # 34 进制索引列表
         self.remaining_draws: int = 70
         self.players: list[PlayerPublicState] = [PlayerPublicState() for _ in range(4)]
+        # 记录已被吃/碰/大明杠从牌河中鸣走的牌张计数，汇总未见余量时扣除以免重复计入
+        self.called_from_river_counts: list[int] = [0] * 34
 
         # 当前响应目标牌信息（鸣牌/荣和/抢杠窗口有效，摸牌回合自动清空）
         self.last_offered_tile: int | None = None
@@ -108,6 +110,7 @@ class IncrementalBoardState:
         # 四人麻将开局配牌 52 + 14 王牌，共 70 张可摸牌（含岭上交换保持上限 70）
         self.remaining_draws = 70
         self.players = [PlayerPublicState() for _ in range(4)]
+        self.called_from_river_counts = [0] * 34
         self.last_offered_tile = None
         self.last_offered_aka = False
         self.last_offered_actor = None
@@ -180,6 +183,8 @@ class IncrementalBoardState:
             ps = self.players[actor]
             ps.open_meld_count += 1
             ps.total_meld_count += 1
+            called_t34, _ = mjai_to_tile34(str(ev["pai"]))
+            self.called_from_river_counts[called_t34] += 1
             all_pais = [str(ev["pai"])] + [str(p) for p in ev.get("consumed", [])]
             for pai in all_pais:
                 t34, is_aka = mjai_to_tile34(pai)

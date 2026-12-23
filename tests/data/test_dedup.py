@@ -13,6 +13,7 @@ from nonoka_bot.data.dedup import (
     build_split_manifests,
     compute_deal_fingerprint,
     is_valid_game_record,
+    load_manifest_id,
     load_split_exclusions,
 )
 
@@ -127,3 +128,49 @@ def test_split_manifests_are_deterministic(tmp_path: Path) -> None:
     p2 = build_split_manifests([shard], tmp_path / "m2", val_count=3, test_count=3, seed=2026)
     assert p1["val"].read_text(encoding="utf-8") == p2["val"].read_text(encoding="utf-8")
     assert p1["test"].read_text(encoding="utf-8") == p2["test"].read_text(encoding="utf-8")
+
+
+def test_build_split_manifests_reuses_frozen_by_default_until_overwrite(tmp_path: Path) -> None:
+    rows1 = [
+        {
+            "game_id": f"g_{i}",
+            "source": "nanfeng",
+            "kyoku_first": 0,
+            "aka_flag": True,
+            "events": _make_events_str("1m", dora=f"{(i % 9) + 1}m"),
+        }
+        for i in range(9)
+    ]
+    shard1 = tmp_path / "s1.parquet"
+    _write_synth_parquet(shard1, rows1)
+    out_dir = tmp_path / "frozen"
+    p_init = build_split_manifests([shard1], out_dir, val_count=2, test_count=2, seed=1)
+    init_val = p_init["val"].read_text(encoding="utf-8")
+    init_test = p_init["test"].read_text(encoding="utf-8")
+    init_mid = load_manifest_id(out_dir)
+    assert init_mid
+
+    # 扩充新分片后默认调用：必须原样复用冻结清单，绝不覆盖
+    rows2 = [
+        {
+            "game_id": f"g2_{i}",
+            "source": "nanfeng",
+            "kyoku_first": 0,
+            "aka_flag": True,
+            "events": _make_events_str("2m", dora=f"{(i % 9) + 1}p"),
+        }
+        for i in range(9)
+    ]
+    shard2 = tmp_path / "s2.parquet"
+    _write_synth_parquet(shard2, rows2)
+    p_reuse = build_split_manifests([shard1, shard2], out_dir, val_count=2, test_count=2, seed=99)
+    assert p_reuse["val"].read_text(encoding="utf-8") == init_val
+    assert p_reuse["test"].read_text(encoding="utf-8") == init_test
+    assert load_manifest_id(out_dir) == init_mid
+
+    # 显式 overwrite=True 才允许重新划分并更新 manifest_id
+    p_over = build_split_manifests(
+        [shard1, shard2], out_dir, val_count=3, test_count=3, seed=99, overwrite=True
+    )
+    assert p_over["val"].read_text(encoding="utf-8") != init_val
+    assert load_manifest_id(out_dir) != init_mid

@@ -165,7 +165,8 @@ def test_fingerprint_exclusion_blocks_differing_game_id_duplicate(tmp_path: Path
     )
     chunks = list(ds.iter_chunks())
     assert len(chunks) == 1
-    _, _, samples = chunks[0]
+    _, _, sample_iter = chunks[0]
+    samples = list(sample_iter)
     assert samples
     assert all(s.sample_id[0] == "g1_keep" for s in samples)
 
@@ -217,7 +218,8 @@ def test_desync_circuit_breaker_triggers_above_one_percent(tmp_path: Path) -> No
         min_games_for_abort=10,
     )
     with pytest.raises(DesyncCircuitBreakerError):
-        list(ds.iter_chunks())
+        for _, _, sample_iter in ds.iter_chunks():
+            list(sample_iter)
 
 
 def test_micro_chunk_ring_shuffle_exact_once_across_resume(tmp_path: Path) -> None:
@@ -225,17 +227,28 @@ def test_micro_chunk_ring_shuffle_exact_once_across_resume(tmp_path: Path) -> No
     shard = tmp_path / "s.parquet"
     _write_games_parquet(shard, logs)
 
-    # 连续跑完 2 个微块（每块 2 局）
-    ds_cont = MahjongChunkIterableDataset([shard], chunk_size_games=2)
+    # 先直接从原始回放桥接收集真实全量 sample_id，作为零漏样真值基准
+    enc = SpatialFeatureEncoder()
+    expected_ids: set[tuple[str, int]] = set()
+    for gid, evs in logs:
+        ev_str = "\n".join(json.dumps(e) for e in evs)
+        for s in iter_game_samples(ev_str, enc, game_id=gid):
+            expected_ids.add(s.sample_id)
+
+    # 连续跑完 2 个微块（每块 2 局，按小批次懒解码）
+    ds_cont = MahjongChunkIterableDataset([shard], chunk_size_games=2, decode_batch_games=1)
     loader_cont = RingShuffleDataLoader(ds_cont, batch_size=32, buffer_size=128, seed=7)
     cont_ids: list[tuple[str, int]] = []
     for batch in loader_cont:
         cont_ids.extend(batch.sample_ids)
-    assert len(cont_ids) == len(set(cont_ids))
+    assert len(cont_ids) == len(set(cont_ids)) == len(expected_ids)
+    assert set(cont_ids) == expected_ids
     assert loader_cont.completed_chunk_cursor() == (0, 2)
 
     # 模拟第 1 个微块完成后中断，再从 completed_chunk_cursor 恢复跑完第 2 个微块
-    ds_part1 = MahjongChunkIterableDataset([shard], chunk_size_games=2, start_chunk=(0, 0))
+    ds_part1 = MahjongChunkIterableDataset(
+        [shard], chunk_size_games=2, start_chunk=(0, 0), decode_batch_games=1
+    )
     loader_part1 = RingShuffleDataLoader(ds_part1, batch_size=32, buffer_size=128, seed=7)
     resume_ids: list[tuple[str, int]] = []
     saved_cursor = (0, 0)
@@ -246,14 +259,39 @@ def test_micro_chunk_ring_shuffle_exact_once_across_resume(tmp_path: Path) -> No
             break
     assert saved_cursor == (0, 1)
 
-    ds_part2 = MahjongChunkIterableDataset([shard], chunk_size_games=2, start_chunk=saved_cursor)
+    ds_part2 = MahjongChunkIterableDataset(
+        [shard], chunk_size_games=2, start_chunk=saved_cursor, decode_batch_games=1
+    )
     loader_part2 = RingShuffleDataLoader(ds_part2, batch_size=32, buffer_size=128, seed=7)
     for batch in loader_part2:
         resume_ids.extend(batch.sample_ids)
 
-    # 精确一次校验：零漏样、零重复
-    assert len(resume_ids) == len(set(resume_ids))
-    assert set(resume_ids) == set(cont_ids)
+    # 精确一次校验：相对原始 sample_id 真值零漏样、零重复
+    assert len(resume_ids) == len(set(resume_ids)) == len(expected_ids)
+    assert set(resume_ids) == expected_ids
+
+
+def test_ring_shuffle_no_tail_sample_drop_across_sizes(tmp_path: Path) -> None:
+    """复现并回归测试旧版环形缓冲在微块末尾漏掉 1 条样本的缺陷。"""
+    logs = [(f"tail_{s}", _record_hanchan_events(seed=30 + s)) for s in range(2)]
+    shard = tmp_path / "tail.parquet"
+    _write_games_parquet(shard, logs)
+
+    enc = SpatialFeatureEncoder()
+    expected_ids = {
+        s.sample_id
+        for gid, evs in logs
+        for s in iter_game_samples("\n".join(json.dumps(e) for e in evs), enc, game_id=gid)
+    }
+    assert len(expected_ids) > 17
+
+    ds = MahjongChunkIterableDataset([shard], chunk_size_games=2, decode_batch_games=1)
+    loader = RingShuffleDataLoader(ds, batch_size=8, buffer_size=17, seed=11)
+    got_ids: list[tuple[str, int]] = []
+    for batch in loader:
+        got_ids.extend(batch.sample_ids)
+    assert len(got_ids) == len(set(got_ids)) == len(expected_ids)
+    assert set(got_ids) == expected_ids
 
 
 def test_zstd_compact_cache_bit_exact_roundtrip(tmp_path: Path) -> None:
@@ -271,6 +309,14 @@ def test_zstd_compact_cache_bit_exact_roundtrip(tmp_path: Path) -> None:
         assert orig.target_action == got.target_action
         assert orig.final_rank == got.final_rank
         assert orig.sample_id == got.sample_id
+
+    # 验证通过 RingShuffleDataLoader 多态读取缓存分片且零漏样
+    loader = RingShuffleDataLoader(
+        CompactZstdIterableDataset([cache_path]), batch_size=6, buffer_size=9, seed=3
+    )
+    got_ids = [sid for batch in loader for sid in batch.sample_ids]
+    assert set(got_ids) == {s.sample_id for s in samples}
+    assert len(got_ids) == len(samples)
 
 
 def test_throughput_benchmark_returns_absolute_and_ratio_metrics(tmp_path: Path) -> None:

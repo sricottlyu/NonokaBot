@@ -157,3 +157,101 @@ def test_resume_auto_exact_once_sample_ids_and_tensorboard(tmp_path: Path) -> No
     assert (save_dir / "best.pt").exists()
     assert (save_dir / "latest.pt").exists()
     assert list(log_dir.glob("events.out.tfevents.*"))
+
+
+def test_mid_chunk_stop_keeps_latest_at_boundary_and_writes_final(tmp_path: Path) -> None:
+    """停在微块内部时，latest.pt 必须停留在上一完整微块边界，仅单独写入 final.pt。"""
+    shard = tmp_path / "mid.parquet"
+    _make_parquet(shard, [10, 11, 12, 13])
+
+    save_dir = tmp_path / "mid_ckpt"
+    log_dir = tmp_path / "mid_tb"
+    # 先跑完第 1 个微块（游标 0->1），再在第 2 个微块内仅跑 1 步（total_steps = chunk1_steps + 1）
+    m1 = RiichiResNet(_tiny_model_cfg())
+    t1 = Trainer(
+        m1,
+        _tiny_train_cfg(),
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="mid-v1",
+    )
+    ds1 = MahjongChunkIterableDataset([shard], chunk_size_games=2, start_chunk=(0, 0))
+    ld1 = RingShuffleDataLoader(ds1, batch_size=32, buffer_size=128, seed=7)
+    seen_chunk1: list[tuple[str, int]] = []
+    t1.fit(
+        ld1,
+        resume="none",
+        on_batch_callback=lambda b: seen_chunk1.extend(b.sample_ids),
+        stop_after_chunks=1,
+    )
+    assert t1.completed_chunk_cursor == (0, 1)
+    steps_after_chunk1 = t1.global_step
+
+    mid_cfg = TrainConfig(
+        tier="test",
+        batch_size=32,
+        lr=1e-3,
+        total_steps=steps_after_chunk1 + 1,
+        chunk_size_games=2,
+        ring_buffer_size=128,
+        num_workers=0,
+        precision="fp32",
+        checkpoint_interval_sec=0,  # 即使定时保存间隔为 0，也绝不能在块内覆写 latest.pt
+        val_interval_steps=99999,
+    )
+    m2 = RiichiResNet(_tiny_model_cfg())
+    t2 = Trainer(
+        m2, mid_cfg, save_dir=save_dir, log_dir=log_dir, device="cpu", manifest_id="mid-v1"
+    )
+    cur = t2.restore_if_available("auto")
+    assert cur == (0, 1)
+    ds2 = MahjongChunkIterableDataset([shard], chunk_size_games=2, start_chunk=cur)
+    ld2 = RingShuffleDataLoader(ds2, batch_size=32, buffer_size=128, seed=7)
+    t2.fit(ld2, resume="auto")
+
+    # 断言 latest.pt 仍精确停在微块边界（step == steps_after_chunk1, cursor == (0, 1)）
+    latest_ckpt = load_checkpoint(save_dir / "latest.pt")
+    assert latest_ckpt["global_step"] == steps_after_chunk1
+    assert tuple(latest_ckpt["completed_chunk_cursor"]) == (0, 1)
+    # final.pt 单独保存了停机前最新一步权重
+    final_ckpt = load_checkpoint(save_dir / "final.pt")
+    assert final_ckpt["global_step"] == steps_after_chunk1 + 1
+
+    # 断言 manifest_id 不一致时拒绝续训
+    m_bad = RiichiResNet(_tiny_model_cfg())
+    t_bad = Trainer(
+        m_bad,
+        _tiny_train_cfg(),
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="different-split",
+    )
+    with pytest.raises(ValueError, match="manifest_id"):
+        t_bad.restore_if_available("auto")
+
+    # 从 latest.pt 恢复跑完第 2 个微块：与全量原始 sample_id 严格零重复零遗漏
+    ds_all = MahjongChunkIterableDataset([shard], chunk_size_games=2)
+    ld_all = RingShuffleDataLoader(ds_all, batch_size=32, buffer_size=128, seed=7)
+    expected_ids = {sid for b in ld_all for sid in b.sample_ids}
+
+    m3 = RiichiResNet(_tiny_model_cfg())
+    t3 = Trainer(
+        m3,
+        _tiny_train_cfg(),
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="mid-v1",
+    )
+    cur3 = t3.restore_if_available("auto")
+    assert cur3 == (0, 1)
+    ds3 = MahjongChunkIterableDataset([shard], chunk_size_games=2, start_chunk=cur3)
+    ld3 = RingShuffleDataLoader(ds3, batch_size=32, buffer_size=128, seed=7)
+    seen_chunk2: list[tuple[str, int]] = []
+    t3.fit(ld3, resume="auto", on_batch_callback=lambda b: seen_chunk2.extend(b.sample_ids))
+
+    combined = seen_chunk1 + seen_chunk2
+    assert len(combined) == len(set(combined)) == len(expected_ids)
+    assert set(combined) == expected_ids

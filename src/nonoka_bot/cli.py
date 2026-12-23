@@ -21,9 +21,10 @@ import torch
 from nonoka_bot.agents import NeuralAgent, RandomBaselineAgent, ShantenHeuristicAgent
 from nonoka_bot.agents import mjai_adapter as mjai_adapter_mod
 from nonoka_bot.benchmark import run_throughput_benchmark
-from nonoka_bot.config import load_model_config, load_train_config
+from nonoka_bot.config import TrainConfig, load_model_config, load_train_config
+from nonoka_bot.data.compact_cache import CompactZstdIterableDataset, write_compact_zstd_shard
 from nonoka_bot.data.dataset import MahjongChunkIterableDataset, RingShuffleDataLoader
-from nonoka_bot.data.dedup import build_split_manifests, load_split_exclusions
+from nonoka_bot.data.dedup import build_split_manifests, load_manifest_id, load_split_exclusions
 from nonoka_bot.data.downloader import download_parquet_shards
 from nonoka_bot.eval import (
     analyze_replay,
@@ -66,35 +67,94 @@ def _find_parquets(data_dir: Path) -> list[Path]:
     return files
 
 
+def _build_training_dataset(
+    data_dir: Path,
+    train_cfg: TrainConfig,
+    *,
+    exclude_game_ids: set[str] | None = None,
+    exclude_fingerprints: set[str] | None = None,
+    start_chunk: tuple[int, int] = (0, 0),
+) -> MahjongChunkIterableDataset | CompactZstdIterableDataset:
+    """按 train_cfg.use_compact_cache 统一选择 zstd 缓存分片或在线 Parquet 流式解码。"""
+    if train_cfg.use_compact_cache:
+        zst_files = sorted(data_dir.rglob("*.zst"))
+        if not zst_files:
+            raise FileNotFoundError(
+                f"已启用 use_compact_cache=true，但在 {data_dir} 未找到 *.zst 缓存分片；"
+                "请先运行 `nonoka cache --data-dir <parquet_dir> --out-dir <cache_dir>`"
+            )
+        return CompactZstdIterableDataset(zst_files, start_chunk=start_chunk)
+    return MahjongChunkIterableDataset(
+        parquet_paths=_find_parquets(data_dir),
+        exclude_game_ids=exclude_game_ids,
+        exclude_fingerprints=exclude_fingerprints,
+        chunk_size_games=train_cfg.chunk_size_games,
+        start_chunk=start_chunk,
+        desync_abort_ratio=train_cfg.desync_abort_ratio,
+        num_workers=train_cfg.num_workers,
+    )
+
+
 def _cmd_download(args: argparse.Namespace) -> int:
     indices = _parse_shard_spec(args.shards)
     dest_dir = Path(args.dest)
     paths = download_parquet_shards(indices, dest_dir=dest_dir)
     print(f"已准备 {len(paths)} 个 Parquet 分片 -> {dest_dir}")
     if args.build_manifest:
+        mdir = Path(args.manifest_dir)
         out = build_split_manifests(
             paths,
-            output_dir=Path(args.manifest_dir),
+            output_dir=mdir,
             val_count=args.val_count,
             test_count=args.test_count,
             seed=args.seed,
+            overwrite=args.force_rebuild_manifest,
         )
-        print(f"已构建全局冻结划分清单: {out}")
+        mid = load_manifest_id(mdir)
+        action = "已强制重建" if args.force_rebuild_manifest else "已准备（默认复用已有）"
+        print(f"{action}冻结划分清单 (manifest_id={mid}): {out}")
+    return 0
+
+
+def _cmd_cache(args: argparse.Namespace) -> int:
+    parquets = _find_parquets(Path(args.data_dir))
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exclude_game_ids: set[str] = set()
+    exclude_fps: set[str] = set()
+    if args.manifest_dir:
+        mdir = Path(args.manifest_dir)
+        mfiles = [
+            p for p in (mdir / "val_manifest.json", mdir / "test_manifest.json") if p.exists()
+        ]
+        if mfiles:
+            exclude_game_ids, exclude_fps = load_split_exclusions(mfiles)
+    ds = MahjongChunkIterableDataset(
+        parquet_paths=parquets,
+        exclude_game_ids=exclude_game_ids,
+        exclude_fingerprints=exclude_fps,
+        chunk_size_games=args.chunk_size_games,
+        num_workers=args.num_workers,
+    )
+    total_samples = 0
+    shard_count = 0
+    for shard_idx, chunk_idx, sample_iter in ds.iter_chunks():
+        out_path = out_dir / f"cache-{shard_idx:05d}-{chunk_idx:05d}.zst"
+        n_written = write_compact_zstd_shard(
+            sample_iter, out_path, compression_level=args.compression_level
+        )
+        total_samples += n_written
+        shard_count += 1
+    print(f"已生成 {shard_count} 个 zstd 缓存分片（共 {total_samples} 条样本）-> {out_dir}")
     return 0
 
 
 def _cmd_benchmark(args: argparse.Namespace) -> int:
-    parquets = _find_parquets(Path(args.data_dir))
     model_cfg = load_model_config(Path(args.model_config))
     train_cfg = load_train_config(Path(args.train_config))
     device = _resolve_device(args.device)
 
-    ds = MahjongChunkIterableDataset(
-        parquet_paths=parquets,
-        chunk_size_games=train_cfg.chunk_size_games,
-        desync_abort_ratio=train_cfg.desync_abort_ratio,
-        num_workers=train_cfg.num_workers,
-    )
+    ds = _build_training_dataset(Path(args.data_dir), train_cfg)
     loader = RingShuffleDataLoader(
         ds,
         batch_size=train_cfg.batch_size,
@@ -114,6 +174,8 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         duration_sec=args.duration,
         target_samples=args.target_samples,
         max_grad_norm=train_cfg.max_grad_norm,
+        precision=train_cfg.precision,
+        value_weight=train_cfg.value_weight,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     if report["data_to_gpu_ratio"] < 0.9:
@@ -130,13 +192,14 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 
 
 def _cmd_train(args: argparse.Namespace) -> int:
-    parquets = _find_parquets(Path(args.data_dir))
+    data_dir = Path(args.data_dir)
     model_cfg = load_model_config(Path(args.model_config))
     train_cfg = load_train_config(Path(args.train_config))
 
     exclude_game_ids: set[str] = set()
     exclude_fps: set[str] = set()
     val_fps: set[str] = set()
+    manifest_id = ""
     if args.manifest_dir:
         mdir = Path(args.manifest_dir)
         val_manifest = mdir / "val_manifest.json"
@@ -144,6 +207,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
         manifest_files = [p for p in (val_manifest, test_manifest) if p.exists()]
         if manifest_files:
             exclude_game_ids, exclude_fps = load_split_exclusions(manifest_files)
+            manifest_id = load_manifest_id(mdir)
         if val_manifest.exists():
             val_data = json.loads(val_manifest.read_text(encoding="utf-8"))
             val_fps = {str(fp) for fp in val_data.get("fingerprints", [])}
@@ -155,19 +219,18 @@ def _cmd_train(args: argparse.Namespace) -> int:
         save_dir=Path(args.save_dir),
         log_dir=Path(args.log_dir),
         device=args.device,
+        manifest_id=manifest_id,
     )
     start_cursor = trainer.restore_if_available(resume=args.resume)
     if start_cursor != (0, 0):
         print(f"已从断点恢复，继续微块游标: {start_cursor}")
 
-    ds = MahjongChunkIterableDataset(
-        parquet_paths=parquets,
+    ds = _build_training_dataset(
+        data_dir,
+        train_cfg,
         exclude_game_ids=exclude_game_ids,
         exclude_fingerprints=exclude_fps,
-        chunk_size_games=train_cfg.chunk_size_games,
         start_chunk=start_cursor,
-        desync_abort_ratio=train_cfg.desync_abort_ratio,
-        num_workers=train_cfg.num_workers,
     )
     loader = RingShuffleDataLoader(
         ds,
@@ -176,9 +239,9 @@ def _cmd_train(args: argparse.Namespace) -> int:
     )
 
     val_loader: RingShuffleDataLoader | None = None
-    if val_fps and args.val_max_games > 0:
+    if val_fps and args.val_max_games > 0 and not train_cfg.use_compact_cache:
         val_ds = MahjongChunkIterableDataset(
-            parquet_paths=parquets,
+            parquet_paths=_find_parquets(data_dir),
             include_fingerprints=val_fps,
             max_games=args.val_max_games,
             chunk_size_games=min(train_cfg.chunk_size_games, args.val_max_games),
@@ -298,7 +361,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--val-count", type=int, default=3000, help="验证集指纹组数")
     p_dl.add_argument("--test-count", type=int, default=3000, help="测试集指纹组数")
     p_dl.add_argument("--seed", type=int, default=2026, help="划分随机种子")
+    p_dl.add_argument(
+        "--force-rebuild-manifest",
+        action="store_true",
+        help="强制覆盖并重建已有冻结划分清单（默认复用）",
+    )
     p_dl.set_defaults(func=_cmd_download)
+
+    # 1.5 cache
+    p_ca = sub.add_parser("cache", help="将训练集 Parquet 预解码为紧凑 zstd 缓存分片")
+    p_ca.add_argument("--data-dir", type=str, required=True, help="Parquet 分片所在目录")
+    p_ca.add_argument("--out-dir", type=str, required=True, help="zstd 缓存输出目录")
+    p_ca.add_argument(
+        "--manifest-dir", type=str, default="", help="冻结划分清单目录（排除 val/test）"
+    )
+    p_ca.add_argument("--chunk-size-games", type=int, default=500, help="每个缓存分片包含的对局数")
+    p_ca.add_argument("--compression-level", type=int, default=3, help="zstd 压缩等级")
+    p_ca.add_argument("--num-workers", type=int, default=2, help="解码线程数")
+    p_ca.set_defaults(func=_cmd_cache)
 
     # 2. benchmark
     p_bm = sub.add_parser("benchmark", help="实测端到端解码与 GPU 训练绝对吞吐量")
