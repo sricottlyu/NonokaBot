@@ -1,0 +1,297 @@
+"""AMP + TensorBoard + 微块精确一次恢复训练器。
+
+设计特点：
+1. 仅在微块完全排空环形缓冲区且完成梯度更新后推进 completed_chunk_cursor
+   并原子写入 latest.pt，严格做到零漏样、零重复。
+2. L4/A100 自动选用 bfloat16，T4 自动选用 float16 + GradScaler，CPU 自动回退 fp32。
+3. 验证集策略交叉熵刷新最优时自动保存 best.pt，并向 TensorBoard 输出 6 类动作准确率。
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch.utils.tensorboard import SummaryWriter
+
+from nonoka_bot.config import TrainConfig
+from nonoka_bot.models.riichi_resnet import RiichiResNet
+from nonoka_bot.training.checkpoint import load_checkpoint, save_checkpoint_atomic
+from nonoka_bot.training.loss import CategoryAccuracyTracker, compute_joint_loss
+
+
+def _resolve_device(device: str | torch.device) -> torch.device:
+    if isinstance(device, torch.device):
+        return device
+    if device == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device)
+
+
+def _capture_rng_state() -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng_state(state: dict[str, Any]) -> None:
+    if "python" in state:
+        random.setstate(state["python"])
+    if "numpy" in state:
+        np.random.set_state(state["numpy"])
+    if "torch" in state:
+        torch.set_rng_state(state["torch"].cpu())
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda"]])
+
+
+class Trainer:
+    """NonokaBot 第一阶段监督学习训练器。"""
+
+    def __init__(
+        self,
+        model: RiichiResNet,
+        train_cfg: TrainConfig,
+        save_dir: Path,
+        log_dir: Path,
+        device: str | torch.device = "auto",
+    ) -> None:
+        self.model = model
+        self.cfg = train_cfg
+        self.save_dir = Path(save_dir)
+        self.log_dir = Path(log_dir)
+        self.device = _resolve_device(device)
+        self.model.to(self.device)
+
+        self.save_dir.mkdir(parents=True, exist_ok=True)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+
+        self.optimizer = torch.optim.AdamW(
+            self.model.parameters(),
+            lr=self.cfg.lr,
+            weight_decay=self.cfg.weight_decay,
+        )
+        self.scheduler = torch.optim.lr_scheduler.LambdaLR(
+            self.optimizer,
+            lr_lambda=self._lr_lambda,
+        )
+
+        # 按设备与配置启用混合精度
+        self.amp_enabled = self.device.type == "cuda" and self.cfg.precision in ("bf16", "fp16")
+        if self.cfg.precision == "bf16" and self.device.type == "cuda":
+            self.amp_dtype = torch.bfloat16
+            self.scaler: torch.amp.GradScaler | None = None
+        elif self.cfg.precision == "fp16" and self.device.type == "cuda":
+            self.amp_dtype = torch.float16
+            self.scaler = torch.amp.GradScaler("cuda")
+        else:
+            self.amp_dtype = torch.float32
+            self.scaler = None
+
+        self.global_step = 0
+        self.best_val_policy_loss = float("inf")
+        self.completed_chunk_cursor: tuple[int, int] = (0, 0)
+
+    def _lr_lambda(self, step: int) -> float:
+        total = max(self.cfg.total_steps, 1)
+        warmup = max(1, int(total * self.cfg.warmup_ratio))
+        if step < warmup:
+            return float(step + 1) / float(warmup)
+        progress = min(1.0, float(step - warmup) / float(max(total - warmup, 1)))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        min_ratio = self.cfg.min_lr / max(self.cfg.lr, 1e-12)
+        return min_ratio + (1.0 - min_ratio) * cosine
+
+    def _build_checkpoint_payload(self) -> dict[str, Any]:
+        return {
+            "model_state": self.model.state_dict(),
+            "model_cfg": self.model.cfg.__dict__,
+            "optimizer_state": self.optimizer.state_dict(),
+            "scheduler_state": self.scheduler.state_dict(),
+            "global_step": self.global_step,
+            "best_val_policy_loss": self.best_val_policy_loss,
+            "completed_chunk_cursor": self.completed_chunk_cursor,
+            "rng_state": _capture_rng_state(),
+        }
+
+    def restore_if_available(self, resume: str = "auto") -> tuple[int, int]:
+        """按 resume 策略尝试加载 latest.pt 并返回应开始的微块游标。"""
+        if resume == "none":
+            return (0, 0)
+        latest_path = self.save_dir / "latest.pt"
+        target_path = latest_path if resume == "auto" else Path(resume)
+        if not target_path.exists():
+            return (0, 0)
+        ckpt = load_checkpoint(target_path, device=self.device)
+        self.model.load_state_dict(ckpt["model_state"])
+        self.optimizer.load_state_dict(ckpt["optimizer_state"])
+        self.scheduler.load_state_dict(ckpt["scheduler_state"])
+        self.global_step = int(ckpt["global_step"])
+        self.best_val_policy_loss = float(ckpt["best_val_policy_loss"])
+        cur = ckpt.get("completed_chunk_cursor", (0, 0))
+        self.completed_chunk_cursor = (int(cur[0]), int(cur[1]))
+        if "rng_state" in ckpt:
+            _restore_rng_state(ckpt["rng_state"])
+        return self.completed_chunk_cursor
+
+    @torch.no_grad()
+    def evaluate_loader(self, val_loader: Any) -> dict[str, float]:
+        """在全局验证集上评估损失、Top-1/Top-3、6 类准确率与 Value Brier 分数。"""
+        self.model.eval()
+        tracker = CategoryAccuracyTracker()
+        p_loss_sum = 0.0
+        v_loss_sum = 0.0
+        sample_sum = 0
+
+        for batch in val_loader:
+            x = batch.features.to(device=self.device, dtype=torch.float32, non_blocking=True)
+            mask = batch.legal_mask.to(device=self.device, non_blocking=True)
+            y_act = batch.target_action.to(device=self.device, non_blocking=True)
+            y_rank = batch.final_rank.to(device=self.device, non_blocking=True)
+            bsz = int(x.shape[0])
+
+            with torch.amp.autocast(
+                device_type=self.device.type,
+                dtype=self.amp_dtype,
+                enabled=self.amp_enabled,
+            ):
+                p_logits, v_logits = self.model(x, mask)
+            lb = compute_joint_loss(
+                p_logits,
+                v_logits,
+                y_act,
+                y_rank,
+                mask,
+                value_weight=self.cfg.value_weight,
+            )
+            p_loss_sum += float(lb.policy_loss.item()) * bsz
+            v_loss_sum += float(lb.value_loss.item()) * bsz
+            sample_sum += bsz
+            tracker.update(p_logits, mask, y_act, v_logits, y_rank)
+
+        metrics = tracker.compute()
+        denom = max(sample_sum, 1)
+        metrics["val_policy_loss"] = p_loss_sum / denom
+        metrics["val_value_loss"] = v_loss_sum / denom
+        self.model.train()
+        return metrics
+
+    def fit(
+        self,
+        train_loader: Any,
+        val_loader: Any | None = None,
+        resume: str = "auto",
+        on_batch_callback: Callable[[Any], None] | None = None,
+        stop_after_chunks: int | None = None,
+    ) -> Path:
+        """执行训练主循环，仅在微块排空边界原子存档 latest.pt。"""
+        writer = SummaryWriter(log_dir=str(self.log_dir))
+        chunks_finished_this_call = 0
+        last_ckpt_time = time.perf_counter()
+        best_path = self.save_dir / "best.pt"
+        latest_path = self.save_dir / "latest.pt"
+
+        try:
+            self.model.train()
+            for batch in train_loader:
+                x = batch.features.to(device=self.device, dtype=torch.float32, non_blocking=True)
+                mask = batch.legal_mask.to(device=self.device, non_blocking=True)
+                y_act = batch.target_action.to(device=self.device, non_blocking=True)
+                y_rank = batch.final_rank.to(device=self.device, non_blocking=True)
+
+                self.optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast(
+                    device_type=self.device.type,
+                    dtype=self.amp_dtype,
+                    enabled=self.amp_enabled,
+                ):
+                    p_logits, v_logits = self.model(x, mask)
+                lb = compute_joint_loss(
+                    p_logits,
+                    v_logits,
+                    y_act,
+                    y_rank,
+                    mask,
+                    value_weight=self.cfg.value_weight,
+                )
+
+                if self.scaler is not None:
+                    self.scaler.scale(lb.total).backward()
+                    self.scaler.unscale_(self.optimizer)
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.max_grad_norm)
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                else:
+                    lb.total.backward()
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.max_grad_norm)
+                    self.optimizer.step()
+
+                self.scheduler.step()
+                self.global_step += 1
+
+                if on_batch_callback is not None:
+                    on_batch_callback(batch)
+
+                writer.add_scalar("train/total_loss", float(lb.total.item()), self.global_step)
+                writer.add_scalar(
+                    "train/policy_loss", float(lb.policy_loss.item()), self.global_step
+                )
+                writer.add_scalar("train/value_loss", float(lb.value_loss.item()), self.global_step)
+                writer.add_scalar(
+                    "train/lr", float(self.scheduler.get_last_lr()[0]), self.global_step
+                )
+
+                # 仅在微块完全排空时推进游标并原子保存 latest.pt（确保精确一次恢复）
+                if batch.chunk_complete:
+                    self.completed_chunk_cursor = tuple(batch.completed_chunk_cursor)
+                    save_checkpoint_atomic(latest_path, self._build_checkpoint_payload())
+                    last_ckpt_time = time.perf_counter()
+                    chunks_finished_this_call += 1
+                    if (
+                        stop_after_chunks is not None
+                        and chunks_finished_this_call >= stop_after_chunks
+                    ):
+                        break
+                elif (time.perf_counter() - last_ckpt_time) >= self.cfg.checkpoint_interval_sec:
+                    # 非微块边界的定时备份仅刷新权重参考，不推进 completed_chunk_cursor
+                    save_checkpoint_atomic(latest_path, self._build_checkpoint_payload())
+                    last_ckpt_time = time.perf_counter()
+
+                if val_loader is not None and self.global_step % self.cfg.val_interval_steps == 0:
+                    metrics = self.evaluate_loader(val_loader)
+                    for k, v in metrics.items():
+                        writer.add_scalar(f"val/{k}", v, self.global_step)
+                    if metrics["val_policy_loss"] < self.best_val_policy_loss:
+                        self.best_val_policy_loss = metrics["val_policy_loss"]
+                        save_checkpoint_atomic(best_path, self._build_checkpoint_payload())
+
+                if self.global_step >= self.cfg.total_steps:
+                    break
+
+            # 收尾时若尚未保存 latest / best，执行最终评估与保存
+            if val_loader is not None:
+                metrics = self.evaluate_loader(val_loader)
+                for k, v in metrics.items():
+                    writer.add_scalar(f"val/{k}", v, self.global_step)
+                if metrics["val_policy_loss"] < self.best_val_policy_loss or not best_path.exists():
+                    self.best_val_policy_loss = min(
+                        self.best_val_policy_loss, metrics["val_policy_loss"]
+                    )
+                    save_checkpoint_atomic(best_path, self._build_checkpoint_payload())
+            save_checkpoint_atomic(latest_path, self._build_checkpoint_payload())
+        finally:
+            writer.flush()
+            writer.close()
+
+        return best_path if best_path.exists() else latest_path

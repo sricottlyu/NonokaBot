@@ -1,0 +1,159 @@
+"""原子存档防损坏与微块精确一次恢复（Sample-ID 集合校验）单元测试。"""
+
+from __future__ import annotations
+
+import json
+import random
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from riichienv import GameRule, RiichiEnv
+
+from nonoka_bot.config import ModelConfig, TrainConfig
+from nonoka_bot.data.dataset import MahjongChunkIterableDataset, RingShuffleDataLoader
+from nonoka_bot.models.riichi_resnet import RiichiResNet
+from nonoka_bot.training.checkpoint import load_checkpoint, save_checkpoint_atomic
+from nonoka_bot.training.trainer import Trainer
+
+
+def _tiny_model_cfg() -> ModelConfig:
+    return ModelConfig(
+        preset="tiny",
+        in_channels=146,
+        num_actions=84,
+        channels=32,
+        num_blocks=2,
+        num_attn_layers=1,
+        attn_heads=4,
+        dropout=0.0,
+    )
+
+
+def _tiny_train_cfg() -> TrainConfig:
+    return TrainConfig(
+        tier="test",
+        batch_size=32,
+        lr=1e-3,
+        total_steps=2000,
+        chunk_size_games=2,
+        ring_buffer_size=128,
+        num_workers=0,
+        precision="fp32",
+        checkpoint_interval_sec=99999,
+        val_interval_steps=99999,
+    )
+
+
+def _make_parquet(path: Path, seeds: list[int]) -> None:
+    rows = []
+    for s in seeds:
+        rng = random.Random(s)
+        env = RiichiEnv(
+            game_mode="4p-red-half",
+            rule=GameRule.default_tenhou(),
+            seed=s,
+            validate_actions=True,
+        )
+        od = env.reset()
+        while not env.done():
+            acts = {pid: rng.choice(obs.legal_actions()) for pid, obs in od.items()}
+            od = env.step(acts)
+        rows.append(
+            {
+                "game_id": f"game_{s}",
+                "source": "nanfeng",
+                "kyoku_first": 0,
+                "aka_flag": True,
+                "events": "\n".join(json.dumps(e) for e in env.mjai_log),
+            }
+        )
+    pq.write_table(pa.Table.from_pylist(rows), path)
+
+
+def test_atomic_save_preserves_previous_checkpoint_on_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ckpt = tmp_path / "latest.pt"
+    save_checkpoint_atomic(ckpt, {"global_step": 10, "tag": "good"})
+
+    def _boom(src: str | Path, dst: str | Path) -> None:
+        raise RuntimeError("模拟 Colab 写盘中断")
+
+    monkeypatch.setattr("nonoka_bot.training.checkpoint.os.replace", _boom)
+    with pytest.raises(RuntimeError):
+        save_checkpoint_atomic(ckpt, {"global_step": 99, "tag": "broken"})
+
+    recovered = load_checkpoint(ckpt)
+    assert recovered["global_step"] == 10
+    assert recovered["tag"] == "good"
+
+
+def test_resume_auto_exact_once_sample_ids_and_tensorboard(tmp_path: Path) -> None:
+    shard = tmp_path / "train.parquet"
+    _make_parquet(shard, [1, 2, 3, 4])
+    val_shard = tmp_path / "val.parquet"
+    _make_parquet(val_shard, [5])
+
+    val_ds = MahjongChunkIterableDataset([val_shard], chunk_size_games=1)
+    val_batches = list(RingShuffleDataLoader(val_ds, batch_size=32, buffer_size=64, seed=1))
+
+    # 1. 连续跑完 2 个微块，记录精确参与梯度更新的 (game_id, step_idx) 集合
+    m_cont = RiichiResNet(_tiny_model_cfg())
+    t_cont = Trainer(
+        m_cont,
+        _tiny_train_cfg(),
+        save_dir=tmp_path / "cont_ckpt",
+        log_dir=tmp_path / "cont_tb",
+        device="cpu",
+    )
+    ds_cont = MahjongChunkIterableDataset([shard], chunk_size_games=2)
+    ld_cont = RingShuffleDataLoader(ds_cont, batch_size=32, buffer_size=128, seed=7)
+    cont_ids: list[tuple[str, int]] = []
+    t_cont.fit(
+        ld_cont,
+        val_loader=val_batches,
+        resume="none",
+        on_batch_callback=lambda b: cont_ids.extend(b.sample_ids),
+    )
+
+    # 2. 跑完第 1 个微块后中断，再用 restore_if_available("auto") 恢复跑完第 2 个微块
+    save_dir = tmp_path / "res_ckpt"
+    log_dir = tmp_path / "res_tb"
+    m1 = RiichiResNet(_tiny_model_cfg())
+    t1 = Trainer(m1, _tiny_train_cfg(), save_dir=save_dir, log_dir=log_dir, device="cpu")
+    ds1 = MahjongChunkIterableDataset([shard], chunk_size_games=2, start_chunk=(0, 0))
+    ld1 = RingShuffleDataLoader(ds1, batch_size=32, buffer_size=128, seed=7)
+    resume_ids: list[tuple[str, int]] = []
+    t1.fit(
+        ld1,
+        val_loader=val_batches,
+        resume="none",
+        on_batch_callback=lambda b: resume_ids.extend(b.sample_ids),
+        stop_after_chunks=1,
+    )
+    assert t1.completed_chunk_cursor == (0, 1)
+
+    m2 = RiichiResNet(_tiny_model_cfg())
+    t2 = Trainer(m2, _tiny_train_cfg(), save_dir=save_dir, log_dir=log_dir, device="cpu")
+    start_cursor = t2.restore_if_available("auto")
+    assert start_cursor == (0, 1)
+    ds2 = MahjongChunkIterableDataset([shard], chunk_size_games=2, start_chunk=start_cursor)
+    ld2 = RingShuffleDataLoader(ds2, batch_size=32, buffer_size=128, seed=7)
+    t2.fit(
+        ld2,
+        val_loader=val_batches,
+        resume="auto",
+        on_batch_callback=lambda b: resume_ids.extend(b.sample_ids),
+    )
+
+    # 严格精确一次：零漏样、零重复
+    assert len(cont_ids) == len(set(cont_ids))
+    assert len(resume_ids) == len(set(resume_ids))
+    assert set(resume_ids) == set(cont_ids)
+    assert t2.completed_chunk_cursor == (0, 2)
+    assert (save_dir / "best.pt").exists()
+    assert (save_dir / "latest.pt").exists()
+    assert list(log_dir.glob("events.out.tfevents.*"))
