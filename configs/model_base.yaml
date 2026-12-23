@@ -1,0 +1,9 @@
+# 主力实战模型配置（L4 / A100 训练，约 11M 参数）
+preset: base
+in_channels: 146
+num_actions: 84
+channels: 256
+num_blocks: 16
+num_attn_layers: 2
+attn_heads: 8
+dropout: 0.05

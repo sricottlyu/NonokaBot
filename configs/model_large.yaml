@@ -1,0 +1,9 @@
+# 进阶扩展模型配置（约 28M 参数）
+preset: large
+in_channels: 146
+num_actions: 84
+channels: 384
+num_blocks: 24
+num_attn_layers: 2
+attn_heads: 8
+dropout: 0.05

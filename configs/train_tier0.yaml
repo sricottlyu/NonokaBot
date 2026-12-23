@@ -1,0 +1,19 @@
+# Tier 0：100 局端到端冒烟训练（T4）
+tier: tier0
+batch_size: 256
+lr: 0.001
+weight_decay: 0.0001
+warmup_ratio: 0.05
+min_lr: 0.00001
+max_grad_norm: 1.0
+value_weight: 0.25
+total_steps: 200
+chunk_size_games: 100
+ring_buffer_size: 4096
+num_workers: 2
+precision: fp16
+checkpoint_interval_sec: 300
+val_interval_steps: 50
+desync_abort_ratio: 0.01
+use_compact_cache: false
+target_samples_per_sec_min: 100.0

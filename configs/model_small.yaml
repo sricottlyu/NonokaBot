@@ -1,0 +1,9 @@
+# 小规模冒烟测试模型（T4 快速验证，约 2M 参数）
+preset: small
+in_channels: 146
+num_actions: 84
+channels: 128
+num_blocks: 8
+num_attn_layers: 1
+attn_heads: 4
+dropout: 0.05

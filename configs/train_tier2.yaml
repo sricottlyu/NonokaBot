@@ -1,0 +1,19 @@
+# Tier 2：主力正式训练（A100 BF16，最终步数按实测吞吐与 CU 预算微调）
+tier: tier2
+batch_size: 1024
+lr: 0.001
+weight_decay: 0.0001
+warmup_ratio: 0.05
+min_lr: 0.00001
+max_grad_norm: 1.0
+value_weight: 0.25
+total_steps: 96000
+chunk_size_games: 2000
+ring_buffer_size: 65536
+num_workers: 8
+precision: bf16
+checkpoint_interval_sec: 1200
+val_interval_steps: 2000
+desync_abort_ratio: 0.01
+use_compact_cache: false
+target_samples_per_sec_min: 2800.0

@@ -1,0 +1,38 @@
+# AI / 本地协作临时文件（严禁入库）
+GEMINI.md
+.agents_progress.md
+
+# 数据集、缓存、模型权重与训练日志
+data/
+checkpoints/
+runs/
+*.pt
+*.pth
+*.parquet
+*.zst
+
+# 凭据与隐私文件
+.env
+*.env
+*.key
+*.pem
+*token*
+*secret*
+
+# Python 与虚拟环境产物
+.venv/
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
