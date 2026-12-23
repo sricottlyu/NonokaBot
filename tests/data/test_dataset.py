@@ -363,3 +363,36 @@ def test_process_pool_matches_sequential_sample_ids(tmp_path: Path) -> None:
     assert len(ids_seq) == len(set(ids_seq))
     assert len(ids_mp) == len(set(ids_mp))
     assert set(ids_mp) == set(ids_seq)
+
+
+def test_ring_shuffle_prefetch_matches_sync_and_clean_early_exit(tmp_path: Path) -> None:
+    """后台异步预取必须与同步模式产出完全一致，且提前中断时不阻塞退出。"""
+    logs = [(f"pf_{s}", _record_hanchan_events(seed=50 + s)) for s in range(4)]
+    shard = tmp_path / "pf.parquet"
+    _write_games_parquet(shard, logs)
+
+    ds_sync = MahjongChunkIterableDataset([shard], chunk_size_games=2, num_workers=0)
+    ld_sync = RingShuffleDataLoader(
+        ds_sync, batch_size=32, buffer_size=128, seed=9, prefetch_batches=0
+    )
+    sync_ids = [sid for b in ld_sync for sid in b.sample_ids]
+
+    ds_pf = MahjongChunkIterableDataset([shard], chunk_size_games=2, num_workers=0)
+    ld_pf = RingShuffleDataLoader(
+        ds_pf, batch_size=32, buffer_size=128, seed=9, prefetch_batches=3
+    )
+    pf_ids = [sid for b in ld_pf for sid in b.sample_ids]
+    assert pf_ids == sync_ids
+    assert ld_pf.completed_chunk_cursor() == ld_sync.completed_chunk_cursor() == (0, 2)
+
+    # 模拟提前在首个微块边界 break，确认生产者线程能迅速干净退出
+    ds_early = MahjongChunkIterableDataset([shard], chunk_size_games=2, num_workers=0)
+    ld_early = RingShuffleDataLoader(
+        ds_early, batch_size=32, buffer_size=128, seed=9, prefetch_batches=3
+    )
+    early_cursor = (0, 0)
+    for b in ld_early:
+        if b.chunk_complete:
+            early_cursor = b.completed_chunk_cursor
+            break
+    assert early_cursor == (0, 1)

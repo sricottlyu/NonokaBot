@@ -9,7 +9,10 @@
 
 from __future__ import annotations
 
+import multiprocessing as mp
+import queue
 import random
+import threading
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
@@ -145,7 +148,13 @@ class MahjongChunkIterableDataset:
         with ExitStack() as stack:
             executor: ProcessPoolExecutor | None = None
             if self.num_workers > 0:
-                executor = stack.enter_context(ProcessPoolExecutor(max_workers=self.num_workers))
+                # 强制 spawn 上下文，避免 Linux Colab 在 CUDA / PyArrow 初始化后 fork 死锁
+                executor = stack.enter_context(
+                    ProcessPoolExecutor(
+                        max_workers=self.num_workers,
+                        mp_context=mp.get_context("spawn"),
+                    )
+                )
 
             for shard_idx, pq_path in enumerate(self.parquet_paths):
                 if shard_idx < start_shard:
@@ -237,11 +246,13 @@ class RingShuffleDataLoader:
         batch_size: int,
         buffer_size: int = 16384,
         seed: int = 2026,
+        prefetch_batches: int = 0,
     ) -> None:
         self.dataset = dataset
         self.batch_size = int(batch_size)
         self.buffer_size = int(buffer_size)
         self.seed = int(seed)
+        self.prefetch_batches = max(0, int(prefetch_batches))
         self._completed_cursor: tuple[int, int] = dataset.start_chunk
 
     def completed_chunk_cursor(self) -> tuple[int, int]:
@@ -270,7 +281,7 @@ class RingShuffleDataLoader:
             completed_chunk_cursor=cursor,
         )
 
-    def __iter__(self) -> Iterator[MiniBatch]:
+    def _iter_batches_sync(self) -> Iterator[MiniBatch]:
         buf_cap = max(self.buffer_size, 1)
         for shard_idx, chunk_idx, sample_iter in self.dataset.iter_chunks():
             next_cursor = (shard_idx, chunk_idx + 1)
@@ -315,3 +326,57 @@ class RingShuffleDataLoader:
                     chunk_complete=is_done,
                     cursor=next_cursor if is_done else self._completed_cursor,
                 )
+
+    def __iter__(self) -> Iterator[MiniBatch]:
+        if self.prefetch_batches <= 0:
+            yield from self._iter_batches_sync()
+            return
+
+        # 后台单线程有界预取队列，让 CPU 解码与 GPU 前/反向完全重叠，同时保持批次顺序不变
+        sentinel = object()
+        buf_q: queue.Queue[object] = queue.Queue(maxsize=self.prefetch_batches)
+        stop_event = threading.Event()
+        err_holder: list[BaseException] = []
+
+        def _producer() -> None:
+            try:
+                for batch in self._iter_batches_sync():
+                    while not stop_event.is_set():
+                        try:
+                            buf_q.put(batch, timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+                    if stop_event.is_set():
+                        break
+            except BaseException as exc:  # noqa: BLE001
+                err_holder.append(exc)
+            finally:
+                while True:
+                    try:
+                        buf_q.put(sentinel, timeout=0.1)
+                        break
+                    except queue.Full:
+                        if stop_event.is_set():
+                            try:
+                                buf_q.get_nowait()
+                            except queue.Empty:
+                                pass
+
+        thread = threading.Thread(target=_producer, daemon=True)
+        thread.start()
+        try:
+            while True:
+                item = buf_q.get()
+                if item is sentinel:
+                    break
+                yield item  # type: ignore[misc]
+            if err_holder:
+                raise err_holder[0]
+        finally:
+            stop_event.set()
+            while thread.is_alive():
+                try:
+                    buf_q.get_nowait()
+                except queue.Empty:
+                    thread.join(timeout=0.05)

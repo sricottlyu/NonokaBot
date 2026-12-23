@@ -74,6 +74,7 @@ def _build_training_dataset(
     exclude_game_ids: set[str] | None = None,
     exclude_fingerprints: set[str] | None = None,
     start_chunk: tuple[int, int] = (0, 0),
+    num_workers: int | None = None,
 ) -> MahjongChunkIterableDataset | CompactZstdIterableDataset:
     """按 train_cfg.use_compact_cache 统一选择 zstd 缓存分片或在线 Parquet 流式解码。"""
     if train_cfg.use_compact_cache:
@@ -84,6 +85,7 @@ def _build_training_dataset(
                 "请先运行 `nonoka cache --data-dir <parquet_dir> --out-dir <cache_dir>`"
             )
         return CompactZstdIterableDataset(zst_files, start_chunk=start_chunk)
+    effective_workers = train_cfg.num_workers if num_workers is None else int(num_workers)
     return MahjongChunkIterableDataset(
         parquet_paths=_find_parquets(data_dir),
         exclude_game_ids=exclude_game_ids,
@@ -91,7 +93,7 @@ def _build_training_dataset(
         chunk_size_games=train_cfg.chunk_size_games,
         start_chunk=start_chunk,
         desync_abort_ratio=train_cfg.desync_abort_ratio,
-        num_workers=train_cfg.num_workers,
+        num_workers=effective_workers,
     )
 
 
@@ -154,11 +156,16 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     train_cfg = load_train_config(Path(args.train_config))
     device = _resolve_device(args.device)
 
-    ds = _build_training_dataset(Path(args.data_dir), train_cfg)
+    ds = _build_training_dataset(
+        Path(args.data_dir),
+        train_cfg,
+        num_workers=args.num_workers,
+    )
     loader = RingShuffleDataLoader(
         ds,
         batch_size=train_cfg.batch_size,
         buffer_size=train_cfg.ring_buffer_size,
+        prefetch_batches=args.prefetch_batches,
     )
     model = RiichiResNet(model_cfg)
     optimizer = torch.optim.AdamW(
@@ -225,17 +232,22 @@ def _cmd_train(args: argparse.Namespace) -> int:
     if start_cursor != (0, 0):
         print(f"已从断点恢复，继续微块游标: {start_cursor}")
 
+    effective_workers = (
+        train_cfg.num_workers if args.num_workers is None else int(args.num_workers)
+    )
     ds = _build_training_dataset(
         data_dir,
         train_cfg,
         exclude_game_ids=exclude_game_ids,
         exclude_fingerprints=exclude_fps,
         start_chunk=start_cursor,
+        num_workers=effective_workers,
     )
     loader = RingShuffleDataLoader(
         ds,
         batch_size=train_cfg.batch_size,
         buffer_size=train_cfg.ring_buffer_size,
+        prefetch_batches=args.prefetch_batches,
     )
 
     val_batches: list | None = None
@@ -246,12 +258,13 @@ def _cmd_train(args: argparse.Namespace) -> int:
             max_games=args.val_max_games,
             chunk_size_games=min(train_cfg.chunk_size_games, args.val_max_games),
             desync_abort_ratio=train_cfg.desync_abort_ratio,
-            num_workers=train_cfg.num_workers,
+            num_workers=effective_workers,
         )
         val_loader = RingShuffleDataLoader(
             val_ds,
             batch_size=train_cfg.batch_size,
             buffer_size=train_cfg.batch_size,
+            prefetch_batches=0,
         )
         # 一次性预加载验证集批次到内存，避免每次验证重复从头扫描并解码 Parquet
         val_batches = list(val_loader)
@@ -395,6 +408,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--duration", type=float, default=60.0, help="基准时长（秒）")
     p_bm.add_argument("--target-samples", type=int, default=100_000_000, help="目标样本总数")
     p_bm.add_argument("--device", type=str, default="auto", help="计算设备 cpu/cuda/auto")
+    p_bm.add_argument(
+        "--num-workers", type=int, default=None, help="覆盖配置中的多进程解码 worker 数"
+    )
+    p_bm.add_argument("--prefetch-batches", type=int, default=4, help="后台异步预取批次数")
     p_bm.set_defaults(func=_cmd_benchmark)
 
     # 3. train
@@ -409,6 +426,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--device", type=str, default="auto", help="计算设备 cpu/cuda/auto")
     p_tr.add_argument("--stop-after-chunks", type=int, default=None, help="最多训练 N 个微块后停止")
     p_tr.add_argument("--val-max-games", type=int, default=150, help="验证集抽样局数上限")
+    p_tr.add_argument(
+        "--num-workers", type=int, default=None, help="覆盖配置中的多进程解码 worker 数"
+    )
+    p_tr.add_argument("--prefetch-batches", type=int, default=4, help="后台异步预取批次数")
     p_tr.set_defaults(func=_cmd_train)
 
     # 4. eval

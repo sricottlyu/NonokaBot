@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import random
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -261,6 +262,8 @@ class Trainer:
         """执行训练主循环；仅在微块完全排空边界写入可恢复的 latest.pt。"""
         writer = SummaryWriter(log_dir=str(self.log_dir))
         chunks_finished_this_call = 0
+        samples_this_call = 0
+        t_fit_start = time.perf_counter()
         last_batch_chunk_complete = False
         best_path = self.save_dir / "best.pt"
         latest_path = self.save_dir / "latest.pt"
@@ -283,6 +286,7 @@ class Trainer:
 
                 self.scheduler.step()
                 self.global_step += 1
+                samples_this_call += int(batch.features.shape[0])
                 last_batch_chunk_complete = bool(batch.chunk_complete)
 
                 if on_batch_callback is not None:
@@ -302,8 +306,9 @@ class Trainer:
                     self.completed_chunk_cursor = tuple(batch.completed_chunk_cursor)
                     save_checkpoint_atomic(latest_path, self._build_checkpoint_payload())
                     chunks_finished_this_call += 1
+                    sps = samples_this_call / max(time.perf_counter() - t_fit_start, 1e-6)
                     print(
-                        f"[chunk] step={self.global_step} "
+                        f"[chunk] step={self.global_step} sps={sps:.1f} "
                         f"saved latest.pt cursor={self.completed_chunk_cursor}",
                         flush=True,
                     )
@@ -317,8 +322,9 @@ class Trainer:
                     metrics = self.evaluate_loader(val_loader)
                     for k, v in metrics.items():
                         writer.add_scalar(f"val/{k}", v, self.global_step)
+                    sps = samples_this_call / max(time.perf_counter() - t_fit_start, 1e-6)
                     print(
-                        f"[val] step={self.global_step} "
+                        f"[val] step={self.global_step} sps={sps:.1f} "
                         f"train_loss={float(lb.total.item()):.4f} "
                         f"val_p_loss={metrics['val_policy_loss']:.4f} "
                         f"top1={metrics['top1']:.4f} "
