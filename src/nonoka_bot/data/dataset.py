@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import random
 from collections.abc import Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -81,7 +82,11 @@ class MahjongChunkIterableDataset:
         self.desync_abort_ratio = float(desync_abort_ratio)
         self.min_games_for_abort = int(min_games_for_abort)
         self.num_workers = int(num_workers)
-        self.decode_batch_games = max(1, int(decode_batch_games))
+        # 多进程模式下适度放大单批任务量，保持所有子进程满载且峰值内存可控
+        base_batch = max(1, int(decode_batch_games))
+        self.decode_batch_games = (
+            max(base_batch, self.num_workers * 8) if self.num_workers > 0 else base_batch
+        )
 
         self.total_games_seen = 0
         self.total_desync_games = 0
@@ -96,16 +101,19 @@ class MahjongChunkIterableDataset:
                 f"({self.total_desync_games}/{self.total_games_seen})"
             )
 
-    def _decode_chunk(self, games: list[tuple[str, str]]) -> list[TrainingSample]:
+    def _decode_chunk(
+        self,
+        games: list[tuple[str, str]],
+        executor: ProcessPoolExecutor | None = None,
+    ) -> list[TrainingSample]:
         samples: list[TrainingSample] = []
-        if self.num_workers > 0 and len(games) > 1:
-            with ThreadPoolExecutor(max_workers=self.num_workers) as ex:
-                for game_samples, failed in ex.map(_decode_game_task, games):
-                    self.total_games_seen += 1
-                    if failed:
-                        self.total_desync_games += 1
-                    else:
-                        samples.extend(game_samples)
+        if executor is not None and len(games) > 1:
+            for game_samples, failed in executor.map(_decode_game_task, games, chunksize=4):
+                self.total_games_seen += 1
+                if failed:
+                    self.total_desync_games += 1
+                else:
+                    samples.extend(game_samples)
         else:
             enc = SpatialFeatureEncoder()
             for gid, ev_str in games:
@@ -117,86 +125,107 @@ class MahjongChunkIterableDataset:
         self._check_circuit_breaker()
         return samples
 
-    def _iter_decoded_chunk(self, games: list[tuple[str, str]]) -> Iterator[TrainingSample]:
+    def _iter_decoded_chunk(
+        self,
+        games: list[tuple[str, str]],
+        executor: ProcessPoolExecutor | None = None,
+    ) -> Iterator[TrainingSample]:
         """按小批次懒解码微块内的对局，避免把整个微块（数 GB）同时驻留内存。"""
         step = self.decode_batch_games
         for start in range(0, len(games), step):
             sub_games = games[start : start + step]
-            yield from self._decode_chunk(sub_games)
+            yield from self._decode_chunk(sub_games, executor=executor)
 
     def iter_chunks(self) -> Iterator[tuple[int, int, Iterator[TrainingSample]]]:
-        """依次产出 (shard_idx, chunk_idx, sample_iter)。"""
+        """依次产出 (shard_idx, chunk_idx, sample_iter)，跨微块复用持久进程池。"""
         seen_fps: set[str] = set(self.exclude_fingerprints)
         start_shard, start_chunk_idx = self.start_chunk
         accepted_games = 0
 
-        for shard_idx, pq_path in enumerate(self.parquet_paths):
-            if shard_idx < start_shard:
-                continue
-            pf = pq.ParquetFile(pq_path)
-            chunk_idx = 0
-            buffer_games: list[tuple[str, str]] = []
+        with ExitStack() as stack:
+            executor: ProcessPoolExecutor | None = None
+            if self.num_workers > 0:
+                executor = stack.enter_context(ProcessPoolExecutor(max_workers=self.num_workers))
 
-            for batch in pf.iter_batches(
-                batch_size=512,
-                columns=["game_id", "source", "kyoku_first", "aka_flag", "events"],
-            ):
-                gids = batch.column("game_id").to_pylist()
-                srcs = batch.column("source").to_pylist()
-                kfs = batch.column("kyoku_first").to_pylist()
-                akas = batch.column("aka_flag").to_pylist()
-                evs = batch.column("events").to_pylist()
+            for shard_idx, pq_path in enumerate(self.parquet_paths):
+                if shard_idx < start_shard:
+                    continue
+                pf = pq.ParquetFile(pq_path)
+                chunk_idx = 0
+                buffer_games: list[tuple[str, str]] = []
 
-                for gid, src, kf, aka, ev_str in zip(gids, srcs, kfs, akas, evs, strict=True):
-                    gid_s = str(gid)
-                    if gid_s in self.exclude_game_ids:
-                        continue
-                    rec = {"source": src, "kyoku_first": kf, "aka_flag": aka}
-                    if not is_valid_game_record(rec):
-                        continue
-                    try:
-                        fp = compute_deal_fingerprint(ev_str)
-                    except ValueError:
-                        # 无法解析东一局发牌的损坏记录也计入失步熔断统计
-                        self.total_games_seen += 1
-                        self.total_desync_games += 1
-                        self._check_circuit_breaker()
-                        continue
-                    if fp in seen_fps:
-                        continue
-                    if (
-                        self.include_fingerprints is not None
-                        and fp not in self.include_fingerprints
-                    ):
-                        continue
-                    seen_fps.add(fp)
-                    buffer_games.append((gid_s, ev_str))
-                    accepted_games += 1
+                for batch in pf.iter_batches(
+                    batch_size=512,
+                    columns=["game_id", "source", "kyoku_first", "aka_flag", "events"],
+                ):
+                    gids = batch.column("game_id").to_pylist()
+                    srcs = batch.column("source").to_pylist()
+                    kfs = batch.column("kyoku_first").to_pylist()
+                    akas = batch.column("aka_flag").to_pylist()
+                    evs = batch.column("events").to_pylist()
 
-                    if len(buffer_games) >= self.chunk_size_games:
-                        if shard_idx == start_shard and chunk_idx < start_chunk_idx:
-                            buffer_games.clear()
-                            chunk_idx += 1
+                    for gid, src, kf, aka, ev_str in zip(gids, srcs, kfs, akas, evs, strict=True):
+                        gid_s = str(gid)
+                        if gid_s in self.exclude_game_ids:
                             continue
-                        chunk_games = list(buffer_games)
-                        buffer_games.clear()
-                        yield shard_idx, chunk_idx, self._iter_decoded_chunk(chunk_games)
-                        chunk_idx += 1
-
-                    if self.max_games is not None and accepted_games >= self.max_games:
-                        if buffer_games and not (
-                            shard_idx == start_shard and chunk_idx < start_chunk_idx
+                        rec = {"source": src, "kyoku_first": kf, "aka_flag": aka}
+                        if not is_valid_game_record(rec):
+                            continue
+                        try:
+                            fp = compute_deal_fingerprint(ev_str)
+                        except ValueError:
+                            # 无法解析东一局发牌的损坏记录也计入失步熔断统计
+                            self.total_games_seen += 1
+                            self.total_desync_games += 1
+                            self._check_circuit_breaker()
+                            continue
+                        if fp in seen_fps:
+                            continue
+                        if (
+                            self.include_fingerprints is not None
+                            and fp not in self.include_fingerprints
                         ):
+                            continue
+                        seen_fps.add(fp)
+                        buffer_games.append((gid_s, ev_str))
+                        accepted_games += 1
+
+                        if len(buffer_games) >= self.chunk_size_games:
+                            if shard_idx == start_shard and chunk_idx < start_chunk_idx:
+                                buffer_games.clear()
+                                chunk_idx += 1
+                                continue
                             chunk_games = list(buffer_games)
                             buffer_games.clear()
-                            yield shard_idx, chunk_idx, self._iter_decoded_chunk(chunk_games)
-                        return
+                            yield (
+                                shard_idx,
+                                chunk_idx,
+                                self._iter_decoded_chunk(chunk_games, executor=executor),
+                            )
+                            chunk_idx += 1
 
-            if buffer_games:
-                if not (shard_idx == start_shard and chunk_idx < start_chunk_idx):
-                    chunk_games = list(buffer_games)
-                    buffer_games.clear()
-                    yield shard_idx, chunk_idx, self._iter_decoded_chunk(chunk_games)
+                        if self.max_games is not None and accepted_games >= self.max_games:
+                            if buffer_games and not (
+                                shard_idx == start_shard and chunk_idx < start_chunk_idx
+                            ):
+                                chunk_games = list(buffer_games)
+                                buffer_games.clear()
+                                yield (
+                                    shard_idx,
+                                    chunk_idx,
+                                    self._iter_decoded_chunk(chunk_games, executor=executor),
+                                )
+                            return
+
+                if buffer_games:
+                    if not (shard_idx == start_shard and chunk_idx < start_chunk_idx):
+                        chunk_games = list(buffer_games)
+                        buffer_games.clear()
+                        yield (
+                            shard_idx,
+                            chunk_idx,
+                            self._iter_decoded_chunk(chunk_games, executor=executor),
+                        )
 
 
 class RingShuffleDataLoader:

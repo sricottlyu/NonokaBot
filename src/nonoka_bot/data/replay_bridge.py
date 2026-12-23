@@ -21,7 +21,6 @@ from riichienv import ActionType, GameRule, RiichiEnv
 from nonoka_bot.data.rank_target import IncompleteGameError, compute_hanchan_final_ranks
 from nonoka_bot.env.action_codec import build_legal_mask, encode_action
 from nonoka_bot.env.board_state import IncrementalBoardState
-from nonoka_bot.env.decision_filter import is_decision_step
 from nonoka_bot.env.encoder import SpatialFeatureEncoder
 
 _PASS_ACTION_ID = 83
@@ -108,15 +107,13 @@ def iter_game_samples(
             if et in ("tsumo", "chi", "pon", "reach") and i + 1 < n:
                 actor = int(ev["actor"])
                 obs = env.get_observation(actor)
-                if not is_decision_step(obs):
+                legal_mask = build_legal_mask(obs)
+                if int(legal_mask.sum()) <= 1:
                     continue
                 target_id = _match_self_action(obs, events[i + 1], actor)
-                if target_id is None:
+                if target_id is None or not legal_mask[target_id]:
                     continue
-                legal_mask = build_legal_mask(obs)
-                if not legal_mask[target_id]:
-                    continue
-                feat = encoder.encode(state, obs, dtype=np.float16)
+                feat = encoder.encode(state, obs, legal_mask=legal_mask, dtype=np.float16)
                 yield TrainingSample(
                     features=feat,
                     legal_mask=legal_mask,
@@ -162,7 +159,8 @@ def iter_game_samples(
                     for rev in claim_events:
                         r_actor = int(rev["actor"])
                         obs = env.get_observation(r_actor)
-                        if not is_decision_step(obs):
+                        legal_mask = build_legal_mask(obs)
+                        if int(legal_mask.sum()) <= 1:
                             continue
                         act = obs.select_action_from_mjai(rev)
                         if act is None and rev.get("type") == "hora":
@@ -173,10 +171,9 @@ def iter_game_samples(
                         if act is None:
                             continue
                         target_id = encode_action(act)
-                        legal_mask = build_legal_mask(obs)
                         if not legal_mask[target_id]:
                             continue
-                        feat = encoder.encode(state, obs, dtype=np.float16)
+                        feat = encoder.encode(state, obs, legal_mask=legal_mask, dtype=np.float16)
                         yield TrainingSample(
                             features=feat,
                             legal_mask=legal_mask,
@@ -191,12 +188,10 @@ def iter_game_samples(
                         if s == source_actor:
                             continue
                         obs = env.get_observation(s)
-                        if not is_decision_step(obs):
-                            continue
                         legal_mask = build_legal_mask(obs)
-                        if not legal_mask[_PASS_ACTION_ID]:
+                        if int(legal_mask.sum()) <= 1 or not legal_mask[_PASS_ACTION_ID]:
                             continue
-                        feat = encoder.encode(state, obs, dtype=np.float16)
+                        feat = encoder.encode(state, obs, legal_mask=legal_mask, dtype=np.float16)
                         yield TrainingSample(
                             features=feat,
                             legal_mask=legal_mask,

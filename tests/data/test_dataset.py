@@ -348,3 +348,18 @@ def test_throughput_benchmark_returns_absolute_and_ratio_metrics(tmp_path: Path)
     assert metrics["effective_train_samples_per_sec"] > 0
     assert metrics["data_to_gpu_ratio"] > 0
     assert metrics["projected_hours_for_target"] > 0
+
+
+def test_process_pool_matches_sequential_sample_ids(tmp_path: Path) -> None:
+    """多进程解码（num_workers=2）必须与单进程产出完全一致的 sample_id 集合。"""
+    logs = [(f"mp_{s}", _record_hanchan_events(seed=40 + s)) for s in range(4)]
+    shard = tmp_path / "mp.parquet"
+    _write_games_parquet(shard, logs)
+
+    ds_seq = MahjongChunkIterableDataset([shard], chunk_size_games=2, num_workers=0)
+    ds_mp = MahjongChunkIterableDataset([shard], chunk_size_games=2, num_workers=2)
+    ids_seq = [s.sample_id for _, _, it in ds_seq.iter_chunks() for s in it]
+    ids_mp = [s.sample_id for _, _, it in ds_mp.iter_chunks() for s in it]
+    assert len(ids_seq) == len(set(ids_seq))
+    assert len(ids_mp) == len(set(ids_mp))
+    assert set(ids_mp) == set(ids_seq)

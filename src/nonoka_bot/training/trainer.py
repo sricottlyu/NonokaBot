@@ -302,6 +302,11 @@ class Trainer:
                     self.completed_chunk_cursor = tuple(batch.completed_chunk_cursor)
                     save_checkpoint_atomic(latest_path, self._build_checkpoint_payload())
                     chunks_finished_this_call += 1
+                    print(
+                        f"[chunk] step={self.global_step} "
+                        f"saved latest.pt cursor={self.completed_chunk_cursor}",
+                        flush=True,
+                    )
                     if (
                         stop_after_chunks is not None
                         and chunks_finished_this_call >= stop_after_chunks
@@ -312,6 +317,15 @@ class Trainer:
                     metrics = self.evaluate_loader(val_loader)
                     for k, v in metrics.items():
                         writer.add_scalar(f"val/{k}", v, self.global_step)
+                    print(
+                        f"[val] step={self.global_step} "
+                        f"train_loss={float(lb.total.item()):.4f} "
+                        f"val_p_loss={metrics['val_policy_loss']:.4f} "
+                        f"top1={metrics['top1']:.4f} "
+                        f"top3={metrics['top3']:.4f} "
+                        f"brier={metrics['val_brier']:.4f}",
+                        flush=True,
+                    )
                     if metrics["val_policy_loss"] < self.best_val_policy_loss:
                         self.best_val_policy_loss = metrics["val_policy_loss"]
                         save_checkpoint_atomic(best_path, self._build_checkpoint_payload())
@@ -324,6 +338,14 @@ class Trainer:
                 metrics = self.evaluate_loader(val_loader)
                 for k, v in metrics.items():
                     writer.add_scalar(f"val/{k}", v, self.global_step)
+                print(
+                    f"[val-final] step={self.global_step} "
+                    f"val_p_loss={metrics['val_policy_loss']:.4f} "
+                    f"top1={metrics['top1']:.4f} "
+                    f"top3={metrics['top3']:.4f} "
+                    f"brier={metrics['val_brier']:.4f}",
+                    flush=True,
+                )
                 if metrics["val_policy_loss"] < self.best_val_policy_loss or not best_path.exists():
                     self.best_val_policy_loss = min(
                         self.best_val_policy_loss, metrics["val_policy_loss"]

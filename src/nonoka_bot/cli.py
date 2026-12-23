@@ -238,7 +238,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
         buffer_size=train_cfg.ring_buffer_size,
     )
 
-    val_loader: RingShuffleDataLoader | None = None
+    val_batches: list | None = None
     if val_fps and args.val_max_games > 0 and not train_cfg.use_compact_cache:
         val_ds = MahjongChunkIterableDataset(
             parquet_paths=_find_parquets(data_dir),
@@ -253,10 +253,13 @@ def _cmd_train(args: argparse.Namespace) -> int:
             batch_size=train_cfg.batch_size,
             buffer_size=train_cfg.batch_size,
         )
+        # 一次性预加载验证集批次到内存，避免每次验证重复从头扫描并解码 Parquet
+        val_batches = list(val_loader)
+        print(f"已预加载验证集: {len(val_batches)} 批次", flush=True)
 
     best_path = trainer.fit(
         train_loader=loader,
-        val_loader=val_loader,
+        val_loader=val_batches,
         resume=args.resume,
         stop_after_chunks=args.stop_after_chunks,
     )
@@ -405,7 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--resume", type=str, default="auto", help="恢复策略 auto/none/路径")
     p_tr.add_argument("--device", type=str, default="auto", help="计算设备 cpu/cuda/auto")
     p_tr.add_argument("--stop-after-chunks", type=int, default=None, help="最多训练 N 个微块后停止")
-    p_tr.add_argument("--val-max-games", type=int, default=200, help="验证集抽样局数上限")
+    p_tr.add_argument("--val-max-games", type=int, default=150, help="验证集抽样局数上限")
     p_tr.set_defaults(func=_cmd_train)
 
     # 4. eval

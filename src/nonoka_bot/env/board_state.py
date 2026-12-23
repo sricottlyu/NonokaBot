@@ -13,8 +13,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 from riichienv import convert as cvt
 
+_RIVER_DECAY: float = 0.85
 _WIND_TO_IDX: dict[str, int] = {"E": 0, "S": 1, "W": 2, "N": 3}
 _RED_MJAI_SET: frozenset[str] = frozenset({"5mr", "5pr", "5sr"})
 _DORA_NEXT_MAP: dict[int, int] = {}
@@ -47,15 +49,16 @@ def _parse_event(raw: str | dict[str, Any]) -> dict[str, Any]:
 
 @dataclass
 class PlayerPublicState:
-    """单个席位的公开信息快照。"""
+    """单个席位的公开信息快照（直接维护 NumPy 向量，避免编码阶段反复转换）。"""
 
     # 牌河记录：顺序保存 (tile34, is_aka, is_tedashi)
     river: list[tuple[int, bool, bool]] = field(default_factory=list)
-    river_counts: list[int] = field(default_factory=lambda: [0] * 34)
-    river_aka: list[bool] = field(default_factory=lambda: [False] * 34)
-    river_tedashi: list[bool] = field(default_factory=lambda: [False] * 34)
+    river_counts: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.int32))
+    river_decay: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
+    river_aka: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
+    river_tedashi: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
     # 现物标记：自家弃牌以及立直宣言后全场弃过的牌均为 100% 安全牌
-    genbutsu: list[bool] = field(default_factory=lambda: [False] * 34)
+    genbutsu: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
     riichi_declared: bool = False
     riichi_pending: bool = False
     riichi_sutehai: int | None = None
@@ -64,12 +67,12 @@ class PlayerPublicState:
     # 副露与暗杠信息
     open_meld_count: int = 0
     total_meld_count: int = 0
-    meld_counts: list[int] = field(default_factory=lambda: [0] * 34)
-    meld_aka: list[bool] = field(default_factory=lambda: [False] * 34)
-    chi_tiles: list[bool] = field(default_factory=lambda: [False] * 34)
-    pon_tiles: list[bool] = field(default_factory=lambda: [False] * 34)
-    open_kan_tiles: list[bool] = field(default_factory=lambda: [False] * 34)
-    ankan_tiles: list[bool] = field(default_factory=lambda: [False] * 34)
+    meld_counts: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.int32))
+    meld_aka: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
+    chi_tiles: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
+    pon_tiles: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
+    open_kan_tiles: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
+    ankan_tiles: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
 
 
 class IncrementalBoardState:
@@ -86,7 +89,7 @@ class IncrementalBoardState:
         self.remaining_draws: int = 70
         self.players: list[PlayerPublicState] = [PlayerPublicState() for _ in range(4)]
         # 记录已被吃/碰/大明杠从牌河中鸣走的牌张计数，汇总未见余量时扣除以免重复计入
-        self.called_from_river_counts: list[int] = [0] * 34
+        self.called_from_river_counts: np.ndarray = np.zeros(34, dtype=np.float32)
 
         # 当前响应目标牌信息（鸣牌/荣和/抢杠窗口有效，摸牌回合自动清空）
         self.last_offered_tile: int | None = None
@@ -110,7 +113,7 @@ class IncrementalBoardState:
         # 四人麻将开局配牌 52 + 14 王牌，共 70 张可摸牌（含岭上交换保持上限 70）
         self.remaining_draws = 70
         self.players = [PlayerPublicState() for _ in range(4)]
-        self.called_from_river_counts = [0] * 34
+        self.called_from_river_counts = np.zeros(34, dtype=np.float32)
         self.last_offered_tile = None
         self.last_offered_aka = False
         self.last_offered_actor = None
@@ -139,16 +142,18 @@ class IncrementalBoardState:
             ps = self.players[actor]
             ps.river.append((t34, is_aka, is_tedashi))
             ps.river_counts[t34] += 1
+            ps.river_decay *= _RIVER_DECAY
+            ps.river_decay[t34] = 1.0
             if is_aka:
-                ps.river_aka[t34] = True
+                ps.river_aka[t34] = 1.0
             if is_tedashi:
-                ps.river_tedashi[t34] = True
+                ps.river_tedashi[t34] = 1.0
                 ps.last_tedashi = t34
             # 弃牌对该玩家自身及所有已宣言立直的玩家均为现物
-            ps.genbutsu[t34] = True
+            ps.genbutsu[t34] = 1.0
             for other in self.players:
                 if other.riichi_declared:
-                    other.genbutsu[t34] = True
+                    other.genbutsu[t34] = 1.0
             # 若刚声明立直（待确认），记录立直宣言牌
             if ps.riichi_pending:
                 ps.riichi_sutehai = t34
@@ -184,19 +189,19 @@ class IncrementalBoardState:
             ps.open_meld_count += 1
             ps.total_meld_count += 1
             called_t34, _ = mjai_to_tile34(str(ev["pai"]))
-            self.called_from_river_counts[called_t34] += 1
+            self.called_from_river_counts[called_t34] += 1.0
             all_pais = [str(ev["pai"])] + [str(p) for p in ev.get("consumed", [])]
             for pai in all_pais:
                 t34, is_aka = mjai_to_tile34(pai)
                 ps.meld_counts[t34] += 1
                 if is_aka:
-                    ps.meld_aka[t34] = True
+                    ps.meld_aka[t34] = 1.0
                 if ev_type == "chi":
-                    ps.chi_tiles[t34] = True
+                    ps.chi_tiles[t34] = 1.0
                 elif ev_type == "pon":
-                    ps.pon_tiles[t34] = True
+                    ps.pon_tiles[t34] = 1.0
                 else:
-                    ps.open_kan_tiles[t34] = True
+                    ps.open_kan_tiles[t34] = 1.0
             self.last_offered_tile = None
             self.last_offered_aka = False
             self.last_offered_actor = None
@@ -209,8 +214,8 @@ class IncrementalBoardState:
             ps = self.players[actor]
             ps.meld_counts[t34] += 1
             if is_aka:
-                ps.meld_aka[t34] = True
-            ps.open_kan_tiles[t34] = True
+                ps.meld_aka[t34] = 1.0
+            ps.open_kan_tiles[t34] = 1.0
             # 加杠窗口可能被他家抢杠荣和，记录目标牌与开杠者
             self.last_offered_tile = t34
             self.last_offered_aka = is_aka
@@ -227,8 +232,8 @@ class IncrementalBoardState:
                     t34, is_aka = mjai_to_tile34(pai)
                     ps.meld_counts[t34] += 1
                     if is_aka:
-                        ps.meld_aka[t34] = True
-                    ps.ankan_tiles[t34] = True
+                        ps.meld_aka[t34] = 1.0
+                    ps.ankan_tiles[t34] = 1.0
                 t34_rob, is_aka_rob = mjai_to_tile34(consumed[0])
                 self.last_offered_tile = t34_rob
                 self.last_offered_aka = is_aka_rob
