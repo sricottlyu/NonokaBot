@@ -358,7 +358,7 @@ git commit -m "feat: 实现跨源去重、全局冻结划分清单与分片下�
 
 ---
 
-### Task 6: tmpfs 回放桥接、单缓冲区流式数据集、`zstd` 压缩兜底与吞吐基准探针
+### Task 6: 纯内存 `RiichiEnv.apply_event` 回放桥接、单缓冲区流式数据集、`zstd` 压缩兜底与吞吐基准探针
 
 **文件：**
 - 创建：`src/nonoka_bot/data/replay_bridge.py`、`src/nonoka_bot/data/dataset.py`、`src/nonoka_bot/data/compact_cache.py`、`src/nonoka_bot/benchmark.py`
@@ -1064,7 +1064,7 @@ git commit -m "feat: add cross-source deduplication, frozen split manifests, and
 
 ---
 
-### Task 6: tmpfs Replay Bridge, Single-Buffer Streaming Dataset, `zstd` Fallback & Benchmark Probe
+### Task 6: Pure-Memory `RiichiEnv.apply_event` Replay Bridge, Single-Buffer Streaming Dataset, `zstd` Fallback & Benchmark Probe
 
 **Files:**
 - Create: `src/nonoka_bot/data/replay_bridge.py`, `src/nonoka_bot/data/dataset.py`, `src/nonoka_bot/data/compact_cache.py`, `src/nonoka_bot/benchmark.py`
