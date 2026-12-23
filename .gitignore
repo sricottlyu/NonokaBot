@@ -2,10 +2,10 @@
 GEMINI.md
 .agents_progress.md
 
-# 数据集、缓存、模型权重与训练日志
-data/
-checkpoints/
-runs/
+# 数据集、缓存、模型权重与训练日志（仅忽略仓库根目录下的运行时目录）
+/data/
+/checkpoints/
+/runs/
 *.pt
 *.pth
 *.parquet
