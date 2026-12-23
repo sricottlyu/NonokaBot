@@ -23,9 +23,13 @@ def download_parquet_shards(
     downloaded: list[Path] = []
     for idx in shard_indices:
         filename = f"data/tenhou-{idx:05d}.parquet"
-        local_target = dest_dir / f"tenhou-{idx:05d}.parquet"
-        if local_target.exists() and local_target.stat().st_size > 0:
-            downloaded.append(local_target)
+        local_flat = dest_dir / f"tenhou-{idx:05d}.parquet"
+        local_nested = dest_dir / filename
+        if local_nested.exists() and local_nested.stat().st_size > 0:
+            downloaded.append(local_nested)
+            continue
+        if local_flat.exists() and local_flat.stat().st_size > 0:
+            downloaded.append(local_flat)
             continue
         cached = hf_hub_download(
             repo_id=repo_id,

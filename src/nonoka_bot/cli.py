@@ -1,0 +1,379 @@
+"""NonokaBot 统一命令行入口（nonoka）。
+
+子命令：
+- download : 下载天凤凤凰桌 Parquet 分片并可选构建全局冻结去重划分清单
+- benchmark: 实测端到端数据解码与 GPU 训练绝对吞吐量（含 CU 耗时预测）
+- train    : 运行微块精确一次恢复的监督学习训练循环
+- eval     : 运行同牌山四座位轮换竞技场
+- analyze  : 对 MJAI .jsonl（或兼容雀魂预设）牌谱执行逐打客观分层复盘
+- mjai-bot : 启动本地标准 MJAI v1 stdin/stdout Bot
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections.abc import Sequence
+from pathlib import Path
+
+import torch
+
+from nonoka_bot.agents import NeuralAgent, RandomBaselineAgent, ShantenHeuristicAgent
+from nonoka_bot.agents import mjai_adapter as mjai_adapter_mod
+from nonoka_bot.benchmark import run_throughput_benchmark
+from nonoka_bot.config import load_model_config, load_train_config
+from nonoka_bot.data.dataset import MahjongChunkIterableDataset, RingShuffleDataLoader
+from nonoka_bot.data.dedup import build_split_manifests, load_split_exclusions
+from nonoka_bot.data.downloader import download_parquet_shards
+from nonoka_bot.eval import (
+    analyze_replay,
+    export_report_json,
+    export_report_markdown,
+    run_duplicate_wall_arena,
+)
+from nonoka_bot.models.riichi_resnet import RiichiResNet
+from nonoka_bot.training.trainer import Trainer
+
+
+def _parse_shard_spec(spec: str) -> list[int]:
+    """解析分片范围字符串，例如 '0-0'、'0,2,5' 或 '0-3,6'。"""
+    indices: list[int] = []
+    for part in spec.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            start_s, end_s = token.split("-", maxsplit=1)
+            start, end = int(start_s), int(end_s)
+            if end < start:
+                raise ValueError(f"非法的分片区间: {token}")
+            indices.extend(range(start, end + 1))
+        else:
+            indices.append(int(token))
+    return sorted(set(indices))
+
+
+def _resolve_device(device: str) -> torch.device:
+    if device == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device)
+
+
+def _find_parquets(data_dir: Path) -> list[Path]:
+    files = sorted(data_dir.rglob("*.parquet"))
+    if not files:
+        raise FileNotFoundError(f"在目录中未找到任何 .parquet 文件: {data_dir}")
+    return files
+
+
+def _cmd_download(args: argparse.Namespace) -> int:
+    indices = _parse_shard_spec(args.shards)
+    dest_dir = Path(args.dest)
+    paths = download_parquet_shards(indices, dest_dir=dest_dir)
+    print(f"已准备 {len(paths)} 个 Parquet 分片 -> {dest_dir}")
+    if args.build_manifest:
+        out = build_split_manifests(
+            paths,
+            output_dir=Path(args.manifest_dir),
+            val_count=args.val_count,
+            test_count=args.test_count,
+            seed=args.seed,
+        )
+        print(f"已构建全局冻结划分清单: {out}")
+    return 0
+
+
+def _cmd_benchmark(args: argparse.Namespace) -> int:
+    parquets = _find_parquets(Path(args.data_dir))
+    model_cfg = load_model_config(Path(args.model_config))
+    train_cfg = load_train_config(Path(args.train_config))
+    device = _resolve_device(args.device)
+
+    ds = MahjongChunkIterableDataset(
+        parquet_paths=parquets,
+        chunk_size_games=train_cfg.chunk_size_games,
+        desync_abort_ratio=train_cfg.desync_abort_ratio,
+        num_workers=train_cfg.num_workers,
+    )
+    loader = RingShuffleDataLoader(
+        ds,
+        batch_size=train_cfg.batch_size,
+        buffer_size=train_cfg.ring_buffer_size,
+    )
+    model = RiichiResNet(model_cfg)
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=train_cfg.lr,
+        weight_decay=train_cfg.weight_decay,
+    )
+    report = run_throughput_benchmark(
+        loader=loader,
+        model=model,
+        optimizer=optimizer,
+        device=device,
+        duration_sec=args.duration,
+        target_samples=args.target_samples,
+        max_grad_norm=train_cfg.max_grad_norm,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if report["data_to_gpu_ratio"] < 0.9:
+        print(
+            "[提示] data_to_gpu_ratio < 0.9，数据解码可能拖慢 GPU，"
+            "建议启用 compact_cache 或增加 worker。"
+        )
+    if report["effective_train_samples_per_sec"] < train_cfg.target_samples_per_sec_min:
+        print(
+            "[提示] 端到端有效吞吐低于配置下限 "
+            f"{train_cfg.target_samples_per_sec_min:.1f} samples/s，建议评估显卡档位或样本规模。"
+        )
+    return 0
+
+
+def _cmd_train(args: argparse.Namespace) -> int:
+    parquets = _find_parquets(Path(args.data_dir))
+    model_cfg = load_model_config(Path(args.model_config))
+    train_cfg = load_train_config(Path(args.train_config))
+
+    exclude_game_ids: set[str] = set()
+    exclude_fps: set[str] = set()
+    val_fps: set[str] = set()
+    if args.manifest_dir:
+        mdir = Path(args.manifest_dir)
+        val_manifest = mdir / "val_manifest.json"
+        test_manifest = mdir / "test_manifest.json"
+        manifest_files = [p for p in (val_manifest, test_manifest) if p.exists()]
+        if manifest_files:
+            exclude_game_ids, exclude_fps = load_split_exclusions(manifest_files)
+        if val_manifest.exists():
+            val_data = json.loads(val_manifest.read_text(encoding="utf-8"))
+            val_fps = {str(fp) for fp in val_data.get("fingerprints", [])}
+
+    model = RiichiResNet(model_cfg)
+    trainer = Trainer(
+        model=model,
+        train_cfg=train_cfg,
+        save_dir=Path(args.save_dir),
+        log_dir=Path(args.log_dir),
+        device=args.device,
+    )
+    start_cursor = trainer.restore_if_available(resume=args.resume)
+    if start_cursor != (0, 0):
+        print(f"已从断点恢复，继续微块游标: {start_cursor}")
+
+    ds = MahjongChunkIterableDataset(
+        parquet_paths=parquets,
+        exclude_game_ids=exclude_game_ids,
+        exclude_fingerprints=exclude_fps,
+        chunk_size_games=train_cfg.chunk_size_games,
+        start_chunk=start_cursor,
+        desync_abort_ratio=train_cfg.desync_abort_ratio,
+        num_workers=train_cfg.num_workers,
+    )
+    loader = RingShuffleDataLoader(
+        ds,
+        batch_size=train_cfg.batch_size,
+        buffer_size=train_cfg.ring_buffer_size,
+    )
+
+    val_loader: RingShuffleDataLoader | None = None
+    if val_fps and args.val_max_games > 0:
+        val_ds = MahjongChunkIterableDataset(
+            parquet_paths=parquets,
+            include_fingerprints=val_fps,
+            max_games=args.val_max_games,
+            chunk_size_games=min(train_cfg.chunk_size_games, args.val_max_games),
+            desync_abort_ratio=train_cfg.desync_abort_ratio,
+            num_workers=train_cfg.num_workers,
+        )
+        val_loader = RingShuffleDataLoader(
+            val_ds,
+            batch_size=train_cfg.batch_size,
+            buffer_size=train_cfg.batch_size,
+        )
+
+    best_path = trainer.fit(
+        train_loader=loader,
+        val_loader=val_loader,
+        resume=args.resume,
+        stop_after_chunks=args.stop_after_chunks,
+    )
+    print(f"训练结束，存档路径: {best_path}")
+    return 0
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    if args.checkpoint:
+        ckpt_path = Path(args.checkpoint)
+        # 复用单个推理实例权重避免重复加载磁盘存档
+        shared_agent = NeuralAgent.from_checkpoint(ckpt_path, device=args.device)
+
+        def cand_factory(_seed: int) -> NeuralAgent:
+            return shared_agent
+    else:
+
+        def cand_factory(seed: int) -> ShantenHeuristicAgent:
+            return ShantenHeuristicAgent(seed=seed)
+
+    if args.opponent == "random":
+
+        def opp_factory(seed: int) -> RandomBaselineAgent:
+            return RandomBaselineAgent(seed=seed)
+    else:
+
+        def opp_factory(seed: int) -> ShantenHeuristicAgent:
+            return ShantenHeuristicAgent(seed=seed)
+
+    report = run_duplicate_wall_arena(
+        candidate_factory=cand_factory,
+        opponent_factory=opp_factory,
+        num_seeds=args.seeds,
+        mode=args.mode,
+        base_seed=args.base_seed,
+        save_sample_log_path=args.save_sample_log,
+    )
+    print(
+        json.dumps(
+            {
+                "mode": report.mode,
+                "num_seeds": report.num_seeds,
+                "num_games": report.num_games,
+                "avg_rank": report.avg_rank,
+                "rank_ci95": list(report.rank_ci95),
+                "rank_rates": list(report.rank_rates),
+                "win_rate": report.win_rate,
+                "deal_in_rate": report.deal_in_rate,
+                "call_rate": report.call_rate,
+                "riichi_rate": report.riichi_rate,
+                "sample_log_path": report.sample_log_path,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_analyze(args: argparse.Namespace) -> int:
+    agent = NeuralAgent.from_checkpoint(Path(args.checkpoint), device=args.device)
+    report = analyze_replay(
+        replay_path=Path(args.replay),
+        seat=args.seat,
+        agent=agent,
+        input_format=args.format,
+        rule_preset=args.rule,
+    )
+    md_text = export_report_markdown(report, path=args.output_md)
+    if args.output_json:
+        export_report_json(report, path=args.output_json)
+    if not args.output_md:
+        print(md_text)
+    else:
+        print(f"复盘报告已写入: {args.output_md}（有效决策 {report.total_decisions} 步）")
+    return 0
+
+
+def _cmd_mjai_bot(args: argparse.Namespace) -> int:
+    forward_argv = ["--seat", str(args.seat), "--device", args.device, "--seed", str(args.seed)]
+    if args.checkpoint:
+        forward_argv.extend(["--checkpoint", args.checkpoint])
+    else:
+        forward_argv.extend(["--baseline", args.baseline])
+    return mjai_adapter_mod.main(forward_argv)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构建 nonoka 根命令行解析器与 6 个子命令。"""
+    parser = argparse.ArgumentParser(
+        prog="nonoka",
+        description="NonokaBot 四人立直麻将 AI 训练、评测与复盘统一 CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # 1. download
+    p_dl = sub.add_parser("download", help="下载天凤凤凰桌 Parquet 分片并可选构建去重划分清单")
+    p_dl.add_argument("--shards", type=str, default="0-0", help="分片索引，如 0-0 / 0,1,2 / 0-23")
+    p_dl.add_argument("--dest", type=str, default="data/raw", help="分片保存目录")
+    p_dl.add_argument("--build-manifest", action="store_true", help="下载后构建冻结划分清单")
+    p_dl.add_argument("--manifest-dir", type=str, default="data/manifests", help="清单目录")
+    p_dl.add_argument("--val-count", type=int, default=3000, help="验证集指纹组数")
+    p_dl.add_argument("--test-count", type=int, default=3000, help="测试集指纹组数")
+    p_dl.add_argument("--seed", type=int, default=2026, help="划分随机种子")
+    p_dl.set_defaults(func=_cmd_download)
+
+    # 2. benchmark
+    p_bm = sub.add_parser("benchmark", help="实测端到端解码与 GPU 训练绝对吞吐量")
+    p_bm.add_argument("--data-dir", type=str, required=True, help="Parquet 分片所在目录")
+    p_bm.add_argument(
+        "--model-config", type=str, default="configs/model_small.yaml", help="模型配置"
+    )
+    p_bm.add_argument(
+        "--train-config", type=str, default="configs/train_tier0.yaml", help="训练配置"
+    )
+    p_bm.add_argument("--duration", type=float, default=60.0, help="基准时长（秒）")
+    p_bm.add_argument("--target-samples", type=int, default=100_000_000, help="目标样本总数")
+    p_bm.add_argument("--device", type=str, default="auto", help="计算设备 cpu/cuda/auto")
+    p_bm.set_defaults(func=_cmd_benchmark)
+
+    # 3. train
+    p_tr = sub.add_parser("train", help="执行微块精确一次恢复的监督学习训练")
+    p_tr.add_argument("--data-dir", type=str, required=True, help="Parquet 分片所在目录")
+    p_tr.add_argument("--model-config", type=str, required=True, help="模型 YAML 配置")
+    p_tr.add_argument("--train-config", type=str, required=True, help="训练 YAML 配置")
+    p_tr.add_argument("--save-dir", type=str, default="checkpoints", help="存档目录")
+    p_tr.add_argument("--log-dir", type=str, default="runs", help="TensorBoard 日志目录")
+    p_tr.add_argument("--manifest-dir", type=str, default="", help="冻结划分清单目录（防泄漏）")
+    p_tr.add_argument("--resume", type=str, default="auto", help="恢复策略 auto/none/路径")
+    p_tr.add_argument("--device", type=str, default="auto", help="计算设备 cpu/cuda/auto")
+    p_tr.add_argument("--stop-after-chunks", type=int, default=None, help="最多训练 N 个微块后停止")
+    p_tr.add_argument("--val-max-games", type=int, default=200, help="验证集抽样局数上限")
+    p_tr.set_defaults(func=_cmd_train)
+
+    # 4. eval
+    p_ev = sub.add_parser("eval", help="运行同牌山四座位轮换竞技场")
+    p_ev.add_argument("--checkpoint", type=str, default="", help="候选模型存档（留空则测向听基线）")
+    p_ev.add_argument(
+        "--opponent", choices=["random", "shanten"], default="shanten", help="对手基线"
+    )
+    p_ev.add_argument("--seeds", type=int, default=100, help="牌山种子数")
+    p_ev.add_argument("--mode", choices=["1v3", "2v2"], default="1v3", help="对阵模式")
+    p_ev.add_argument("--base-seed", type=int, default=2026, help="起始随机种子")
+    p_ev.add_argument("--device", type=str, default="auto", help="计算设备 cpu/cuda/auto")
+    p_ev.add_argument("--save-sample-log", type=str, default=None, help="保存首局 MJAI .jsonl 路径")
+    p_ev.set_defaults(func=_cmd_eval)
+
+    # 5. analyze
+    p_an = sub.add_parser("analyze", help="对单场牌谱执行客观分层逐打复盘")
+    p_an.add_argument("--replay", type=str, required=True, help="牌谱文件路径")
+    p_an.add_argument("--seat", type=int, required=True, choices=[0, 1, 2, 3], help="分析席位")
+    p_an.add_argument("--checkpoint", type=str, required=True, help="模型存档路径")
+    p_an.add_argument(
+        "--format", choices=["auto", "mjai", "mjsoul"], default="auto", help="牌谱格式"
+    )
+    p_an.add_argument("--rule", choices=["tenhou", "mjsoul"], default="tenhou", help="规则预设")
+    p_an.add_argument("--output-md", type=str, default=None, help="导出 Markdown 报告路径")
+    p_an.add_argument("--output-json", type=str, default=None, help="导出 JSON 报告路径")
+    p_an.add_argument("--device", type=str, default="auto", help="计算设备 cpu/cuda/auto")
+    p_an.set_defaults(func=_cmd_analyze)
+
+    # 6. mjai-bot
+    p_mb = sub.add_parser("mjai-bot", help="启动本地标准 MJAI v1 stdin/stdout Bot")
+    p_mb.add_argument("--seat", type=int, required=True, choices=[0, 1, 2, 3], help="席位编号")
+    group = p_mb.add_mutually_exclusive_group(required=True)
+    group.add_argument("--checkpoint", type=str, help="模型存档路径")
+    group.add_argument("--baseline", choices=["random", "shanten"], help="内置基线智能体")
+    p_mb.add_argument("--device", type=str, default="auto", help="计算设备 cpu/cuda/auto")
+    p_mb.add_argument("--seed", type=int, default=0, help="基线随机种子")
+    p_mb.set_defaults(func=_cmd_mjai_bot)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI 主入口。"""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

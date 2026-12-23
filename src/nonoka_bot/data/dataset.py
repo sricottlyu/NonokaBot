@@ -60,6 +60,8 @@ class MahjongChunkIterableDataset:
         parquet_paths: Sequence[Path],
         exclude_game_ids: set[str] | None = None,
         exclude_fingerprints: set[str] | None = None,
+        include_fingerprints: set[str] | None = None,
+        max_games: int | None = None,
         chunk_size_games: int = 2000,
         start_chunk: tuple[int, int] = (0, 0),
         desync_abort_ratio: float = 0.01,
@@ -69,6 +71,10 @@ class MahjongChunkIterableDataset:
         self.parquet_paths = [Path(p) for p in parquet_paths]
         self.exclude_game_ids = set(exclude_game_ids or ())
         self.exclude_fingerprints = set(exclude_fingerprints or ())
+        self.include_fingerprints = (
+            set(include_fingerprints) if include_fingerprints is not None else None
+        )
+        self.max_games = int(max_games) if max_games is not None else None
         self.chunk_size_games = int(chunk_size_games)
         self.start_chunk = (int(start_chunk[0]), int(start_chunk[1]))
         self.desync_abort_ratio = float(desync_abort_ratio)
@@ -113,6 +119,7 @@ class MahjongChunkIterableDataset:
         """依次产出 (shard_idx, chunk_idx, samples)。"""
         seen_fps: set[str] = set(self.exclude_fingerprints)
         start_shard, start_chunk_idx = self.start_chunk
+        accepted_games = 0
 
         for shard_idx, pq_path in enumerate(self.parquet_paths):
             if shard_idx < start_shard:
@@ -148,8 +155,14 @@ class MahjongChunkIterableDataset:
                         continue
                     if fp in seen_fps:
                         continue
+                    if (
+                        self.include_fingerprints is not None
+                        and fp not in self.include_fingerprints
+                    ):
+                        continue
                     seen_fps.add(fp)
                     buffer_games.append((gid_s, ev_str))
+                    accepted_games += 1
 
                     if len(buffer_games) >= self.chunk_size_games:
                         if shard_idx == start_shard and chunk_idx < start_chunk_idx:
@@ -160,6 +173,15 @@ class MahjongChunkIterableDataset:
                         buffer_games.clear()
                         yield shard_idx, chunk_idx, samples
                         chunk_idx += 1
+
+                    if self.max_games is not None and accepted_games >= self.max_games:
+                        if buffer_games and not (
+                            shard_idx == start_shard and chunk_idx < start_chunk_idx
+                        ):
+                            samples = self._decode_chunk(buffer_games)
+                            buffer_games.clear()
+                            yield shard_idx, chunk_idx, samples
+                        return
 
             if buffer_games:
                 if not (shard_idx == start_shard and chunk_idx < start_chunk_idx):
