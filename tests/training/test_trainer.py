@@ -272,3 +272,74 @@ def test_trainer_checkpoint_keys_have_no_compile_prefix(tmp_path: Path) -> None:
     assert payload["model_state"]
     assert all(not k.startswith("_orig_mod.") for k in payload["model_state"])
     assert trainer._raw_model is model
+
+
+def test_resume_rejects_mismatched_shard_sequence_and_allows_legacy_ckpt(tmp_path: Path) -> None:
+    """续训时若训练分片集合或顺序变化必须报错拦截；兼容无该字段的旧存档。"""
+    save_dir = tmp_path / "seq_ckpt"
+    log_dir = tmp_path / "seq_tb"
+    model = RiichiResNet(_tiny_model_cfg())
+    t_orig = Trainer(
+        model,
+        _tiny_train_cfg(),
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="m-1",
+        shard_sequence=["tenhou-00015.parquet", "tenhou-00014.parquet"],
+    )
+    t_orig.completed_chunk_cursor = (0, 3)
+    save_checkpoint_atomic(save_dir / "latest.pt", t_orig._build_checkpoint_payload())
+
+    # 顺序互换 -> 拒绝
+    t_reordered = Trainer(
+        RiichiResNet(_tiny_model_cfg()),
+        _tiny_train_cfg(),
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="m-1",
+        shard_sequence=["tenhou-00014.parquet", "tenhou-00015.parquet"],
+    )
+    with pytest.raises(ValueError, match="分片顺序"):
+        t_reordered.restore_if_available("auto")
+
+    # 增减分片 -> 拒绝
+    t_extra = Trainer(
+        RiichiResNet(_tiny_model_cfg()),
+        _tiny_train_cfg(),
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="m-1",
+        shard_sequence=["tenhou-00015.parquet", "tenhou-00014.parquet", "tenhou-00000.parquet"],
+    )
+    with pytest.raises(ValueError, match="分片顺序"):
+        t_extra.restore_if_available("auto")
+
+    # 集合与顺序完全一致 -> 正常恢复
+    t_ok = Trainer(
+        RiichiResNet(_tiny_model_cfg()),
+        _tiny_train_cfg(),
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="m-1",
+        shard_sequence=["tenhou-00015.parquet", "tenhou-00014.parquet"],
+    )
+    assert t_ok.restore_if_available("auto") == (0, 3)
+
+    # 兼容缺少 shard_sequence 字段的旧存档
+    legacy_payload = t_orig._build_checkpoint_payload()
+    legacy_payload.pop("shard_sequence", None)
+    save_checkpoint_atomic(save_dir / "latest.pt", legacy_payload)
+    t_legacy = Trainer(
+        RiichiResNet(_tiny_model_cfg()),
+        _tiny_train_cfg(),
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="m-1",
+        shard_sequence=["tenhou-00015.parquet", "tenhou-00014.parquet"],
+    )
+    assert t_legacy.restore_if_available("auto") == (0, 3)

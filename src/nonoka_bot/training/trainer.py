@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -138,6 +138,7 @@ class Trainer:
         log_dir: Path,
         device: str | torch.device = "auto",
         manifest_id: str = "",
+        shard_sequence: Sequence[str] | None = None,
         compile_model: bool = False,
     ) -> None:
         self.cfg = train_cfg
@@ -145,6 +146,7 @@ class Trainer:
         self.log_dir = Path(log_dir)
         self.device = _resolve_device(device)
         self.manifest_id = str(manifest_id)
+        self.shard_sequence: tuple[str, ...] = tuple(str(s) for s in (shard_sequence or ()))
         enable_cuda_fast_math(self.device)
 
         # 始终保留未包装的原始模型引用，确保存档键名不含 _orig_mod. 前缀
@@ -196,6 +198,7 @@ class Trainer:
             "best_val_policy_loss": self.best_val_policy_loss,
             "completed_chunk_cursor": self.completed_chunk_cursor,
             "manifest_id": self.manifest_id,
+            "shard_sequence": list(self.shard_sequence),
             "rng_state": _capture_rng_state(),
         }
 
@@ -213,6 +216,12 @@ class Trainer:
             raise ValueError(
                 f"断点存档的 manifest_id ({ckpt_manifest_id}) 与当前划分清单 "
                 f"({self.manifest_id}) 不一致，拒绝续训以防验证/测试集泄漏"
+            )
+        ckpt_shards = tuple(str(s) for s in ckpt.get("shard_sequence", ()))
+        if ckpt_shards and self.shard_sequence and ckpt_shards != self.shard_sequence:
+            raise ValueError(
+                f"断点存档的训练分片顺序 ({ckpt_shards}) 与当前分片顺序 "
+                f"({self.shard_sequence}) 不一致，拒绝续训以防漏训或重复训练"
             )
         self._raw_model.load_state_dict(ckpt["model_state"])
         self.optimizer.load_state_dict(ckpt["optimizer_state"])

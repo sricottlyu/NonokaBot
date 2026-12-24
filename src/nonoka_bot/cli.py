@@ -68,6 +68,28 @@ def _find_parquets(data_dir: Path) -> list[Path]:
     return files
 
 
+def _resolve_training_shard_paths(
+    data_dir: Path,
+    train_cfg: TrainConfig,
+    *,
+    reverse_shards: bool = False,
+) -> list[Path]:
+    """解析有序的训练分片文件列表，作为数据集构建与断点校验的唯一真值。"""
+    if train_cfg.use_compact_cache:
+        zst_files = sorted(data_dir.rglob("*.zst"))
+        if not zst_files:
+            raise FileNotFoundError(
+                f"已启用 use_compact_cache=true，但在 {data_dir} 未找到 *.zst 缓存分片；"
+                "请先运行 `nonoka cache --data-dir <parquet_dir> --out-dir <cache_dir>`"
+            )
+        return zst_files
+    parquet_paths = _find_parquets(data_dir)
+    if reverse_shards:
+        # 倒序读取分片，优先使用较新的凤凰桌牌谱；验证集仍单独从默认顺序分片加载
+        parquet_paths = list(reversed(parquet_paths))
+    return parquet_paths
+
+
 def _build_training_dataset(
     data_dir: Path,
     train_cfg: TrainConfig,
@@ -77,23 +99,23 @@ def _build_training_dataset(
     start_chunk: tuple[int, int] = (0, 0),
     num_workers: int | None = None,
     reverse_shards: bool = False,
+    shard_paths: list[Path] | None = None,
 ) -> MahjongChunkIterableDataset | CompactZstdIterableDataset:
     """按 train_cfg.use_compact_cache 统一选择 zstd 缓存分片或在线 Parquet 流式解码。"""
+    resolved_paths = (
+        shard_paths
+        if shard_paths is not None
+        else _resolve_training_shard_paths(
+            data_dir,
+            train_cfg,
+            reverse_shards=reverse_shards,
+        )
+    )
     if train_cfg.use_compact_cache:
-        zst_files = sorted(data_dir.rglob("*.zst"))
-        if not zst_files:
-            raise FileNotFoundError(
-                f"已启用 use_compact_cache=true，但在 {data_dir} 未找到 *.zst 缓存分片；"
-                "请先运行 `nonoka cache --data-dir <parquet_dir> --out-dir <cache_dir>`"
-            )
-        return CompactZstdIterableDataset(zst_files, start_chunk=start_chunk)
+        return CompactZstdIterableDataset(resolved_paths, start_chunk=start_chunk)
     effective_workers = train_cfg.num_workers if num_workers is None else int(num_workers)
-    parquet_paths = _find_parquets(data_dir)
-    if reverse_shards:
-        # 倒序读取分片，优先使用较新的凤凰桌牌谱；验证集仍单独从默认顺序分片加载
-        parquet_paths = list(reversed(parquet_paths))
     return MahjongChunkIterableDataset(
-        parquet_paths=parquet_paths,
+        parquet_paths=resolved_paths,
         exclude_game_ids=exclude_game_ids,
         exclude_fingerprints=exclude_fingerprints,
         chunk_size_games=train_cfg.chunk_size_games,
@@ -229,6 +251,11 @@ def _cmd_train(args: argparse.Namespace) -> int:
             val_data = json.loads(val_manifest.read_text(encoding="utf-8"))
             val_fps = {str(fp) for fp in val_data.get("fingerprints", [])}
 
+    train_shard_paths = _resolve_training_shard_paths(
+        data_dir,
+        train_cfg,
+        reverse_shards=args.reverse_shards,
+    )
     model = RiichiResNet(model_cfg)
     trainer = Trainer(
         model=model,
@@ -237,6 +264,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
         log_dir=Path(args.log_dir),
         device=args.device,
         manifest_id=manifest_id,
+        shard_sequence=[p.name for p in train_shard_paths],
         compile_model=args.compile,
     )
     start_cursor = trainer.restore_if_available(resume=args.resume)
@@ -254,6 +282,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
         start_chunk=start_cursor,
         num_workers=effective_workers,
         reverse_shards=args.reverse_shards,
+        shard_paths=train_shard_paths,
     )
     loader = RingShuffleDataLoader(
         ds,
