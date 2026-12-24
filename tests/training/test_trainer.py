@@ -255,3 +255,20 @@ def test_mid_chunk_stop_keeps_latest_at_boundary_and_writes_final(tmp_path: Path
     combined = seen_chunk1 + seen_chunk2
     assert len(combined) == len(set(combined)) == len(expected_ids)
     assert set(combined) == expected_ids
+
+
+def test_trainer_checkpoint_keys_have_no_compile_prefix(tmp_path: Path) -> None:
+    """确认 Trainer 始终通过 _raw_model 保存权重，键名不含 _orig_mod. 前缀。"""
+    model = RiichiResNet(_tiny_model_cfg())
+    trainer = Trainer(
+        model,
+        _tiny_train_cfg(),
+        save_dir=tmp_path / "ckpt",
+        log_dir=tmp_path / "tb",
+        device="cpu",
+        compile_model=False,
+    )
+    payload = trainer._build_checkpoint_payload()
+    assert payload["model_state"]
+    assert all(not k.startswith("_orig_mod.") for k in payload["model_state"])
+    assert trainer._raw_model is model

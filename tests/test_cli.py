@@ -186,3 +186,33 @@ def test_cli_cache_and_compact_benchmark_smoke(tmp_path: Path) -> None:
         ]
     )
     assert rc_bm == 0
+
+
+def test_cli_parses_tier2_flags() -> None:
+    from nonoka_bot.cli import build_parser
+
+    parser = build_parser()
+    bm_args = parser.parse_args(
+        ["benchmark", "--data-dir", "data", "--compile", "--reverse-shards"]
+    )
+    assert bm_args.compile is True
+    assert bm_args.reverse_shards is True
+
+    tr_args = parser.parse_args(
+        [
+            "train",
+            "--data-dir",
+            "data",
+            "--model-config",
+            "configs/model_large.yaml",
+            "--train-config",
+            "configs/train_tier2.yaml",
+            "--compile",
+            "--reverse-shards",
+            "--total-steps",
+            "1234",
+        ]
+    )
+    assert tr_args.compile is True
+    assert tr_args.reverse_shards is True
+    assert tr_args.total_steps == 1234

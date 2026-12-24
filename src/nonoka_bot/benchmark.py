@@ -12,7 +12,7 @@ from typing import Any
 
 import torch
 
-from nonoka_bot.training.trainer import configure_amp, train_single_step
+from nonoka_bot.training.trainer import configure_amp, enable_cuda_fast_math, train_single_step
 
 
 def run_throughput_benchmark(
@@ -25,11 +25,42 @@ def run_throughput_benchmark(
     max_grad_norm: float = 1.0,
     precision: str = "fp32",
     value_weight: float = 0.25,
+    compile_model: bool = False,
+    warmup_steps: int = 3,
 ) -> dict[str, float]:
-    """运行限时端到端基准测试（复用正式训练 AMP 单步更新）并返回吞吐指标。"""
+    """运行限时端到端基准测试（复用正式训练 AMP/TF32 单步更新）并返回吞吐指标。"""
+    enable_cuda_fast_math(device)
     model.to(device)
     model.train()
+    if compile_model and device.type == "cuda":
+        model = torch.compile(model, dynamic=True)
     amp_enabled, amp_dtype, scaler = configure_amp(device, precision)
+
+    it = iter(loader)
+
+    # CUDA 预热（含 Triton 编译与显存池初始化），避免污染正式 60 秒稳态吞吐窗口
+    if device.type == "cuda" and warmup_steps > 0:
+        for _ in range(warmup_steps):
+            try:
+                batch = next(it)
+            except StopIteration:
+                it = iter(loader)
+                try:
+                    batch = next(it)
+                except StopIteration:
+                    break
+            train_single_step(
+                model,
+                optimizer,
+                batch,
+                device,
+                amp_enabled=amp_enabled,
+                amp_dtype=amp_dtype,
+                scaler=scaler,
+                value_weight=value_weight,
+                max_grad_norm=max_grad_norm,
+            )
+            torch.cuda.synchronize()
 
     data_time = 0.0
     train_time = 0.0
@@ -37,7 +68,6 @@ def run_throughput_benchmark(
     steps = 0
 
     t_start = time.perf_counter()
-    it = iter(loader)
 
     while (time.perf_counter() - t_start) < duration_sec:
         td0 = time.perf_counter()

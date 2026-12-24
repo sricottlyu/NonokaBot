@@ -26,6 +26,15 @@ from nonoka_bot.training.checkpoint import load_checkpoint, save_checkpoint_atom
 from nonoka_bot.training.loss import CategoryAccuracyTracker, LossBreakdown, compute_joint_loss
 
 
+def enable_cuda_fast_math(device: torch.device) -> None:
+    """在 CUDA 设备上开启 TF32 与 cuDNN Benchmark，提升现代 GPU（L4 / A100）训练吞吐。"""
+    if device.type != "cuda":
+        return
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+
 def configure_amp(
     device: torch.device,
     precision: str,
@@ -129,20 +138,22 @@ class Trainer:
         log_dir: Path,
         device: str | torch.device = "auto",
         manifest_id: str = "",
+        compile_model: bool = False,
     ) -> None:
-        self.model = model
         self.cfg = train_cfg
         self.save_dir = Path(save_dir)
         self.log_dir = Path(log_dir)
         self.device = _resolve_device(device)
         self.manifest_id = str(manifest_id)
-        self.model.to(self.device)
+        enable_cuda_fast_math(self.device)
 
+        # 始终保留未包装的原始模型引用，确保存档键名不含 _orig_mod. 前缀
+        self._raw_model = model.to(self.device)
         self.save_dir.mkdir(parents=True, exist_ok=True)
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
         self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
+            self._raw_model.parameters(),
             lr=self.cfg.lr,
             weight_decay=self.cfg.weight_decay,
         )
@@ -150,6 +161,11 @@ class Trainer:
             self.optimizer,
             lr_lambda=self._lr_lambda,
         )
+
+        if compile_model and self.device.type == "cuda":
+            self.model: torch.nn.Module = torch.compile(self._raw_model, dynamic=True)
+        else:
+            self.model = self._raw_model
 
         # 按设备与配置启用混合精度（与 benchmark 共用同一套配置函数）
         self.amp_enabled, self.amp_dtype, self.scaler = configure_amp(
@@ -172,8 +188,8 @@ class Trainer:
 
     def _build_checkpoint_payload(self) -> dict[str, Any]:
         return {
-            "model_state": self.model.state_dict(),
-            "model_cfg": self.model.cfg.__dict__,
+            "model_state": self._raw_model.state_dict(),
+            "model_cfg": self._raw_model.cfg.__dict__,
             "optimizer_state": self.optimizer.state_dict(),
             "scheduler_state": self.scheduler.state_dict(),
             "global_step": self.global_step,
@@ -198,7 +214,7 @@ class Trainer:
                 f"断点存档的 manifest_id ({ckpt_manifest_id}) 与当前划分清单 "
                 f"({self.manifest_id}) 不一致，拒绝续训以防验证/测试集泄漏"
             )
-        self.model.load_state_dict(ckpt["model_state"])
+        self._raw_model.load_state_dict(ckpt["model_state"])
         self.optimizer.load_state_dict(ckpt["optimizer_state"])
         self.scheduler.load_state_dict(ckpt["scheduler_state"])
         self.global_step = int(ckpt["global_step"])

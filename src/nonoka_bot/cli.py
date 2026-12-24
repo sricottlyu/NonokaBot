@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 from collections.abc import Sequence
 from pathlib import Path
@@ -75,6 +76,7 @@ def _build_training_dataset(
     exclude_fingerprints: set[str] | None = None,
     start_chunk: tuple[int, int] = (0, 0),
     num_workers: int | None = None,
+    reverse_shards: bool = False,
 ) -> MahjongChunkIterableDataset | CompactZstdIterableDataset:
     """按 train_cfg.use_compact_cache 统一选择 zstd 缓存分片或在线 Parquet 流式解码。"""
     if train_cfg.use_compact_cache:
@@ -86,8 +88,12 @@ def _build_training_dataset(
             )
         return CompactZstdIterableDataset(zst_files, start_chunk=start_chunk)
     effective_workers = train_cfg.num_workers if num_workers is None else int(num_workers)
+    parquet_paths = _find_parquets(data_dir)
+    if reverse_shards:
+        # 倒序读取分片，优先使用较新的凤凰桌牌谱；验证集仍单独从默认顺序分片加载
+        parquet_paths = list(reversed(parquet_paths))
     return MahjongChunkIterableDataset(
-        parquet_paths=_find_parquets(data_dir),
+        parquet_paths=parquet_paths,
         exclude_game_ids=exclude_game_ids,
         exclude_fingerprints=exclude_fingerprints,
         chunk_size_games=train_cfg.chunk_size_games,
@@ -160,6 +166,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         Path(args.data_dir),
         train_cfg,
         num_workers=args.num_workers,
+        reverse_shards=args.reverse_shards,
     )
     loader = RingShuffleDataLoader(
         ds,
@@ -183,6 +190,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         max_grad_norm=train_cfg.max_grad_norm,
         precision=train_cfg.precision,
         value_weight=train_cfg.value_weight,
+        compile_model=args.compile,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     if report["data_to_gpu_ratio"] < 0.9:
@@ -202,6 +210,8 @@ def _cmd_train(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     model_cfg = load_model_config(Path(args.model_config))
     train_cfg = load_train_config(Path(args.train_config))
+    if args.total_steps is not None:
+        train_cfg = dataclasses.replace(train_cfg, total_steps=args.total_steps)
 
     exclude_game_ids: set[str] = set()
     exclude_fps: set[str] = set()
@@ -227,6 +237,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
         log_dir=Path(args.log_dir),
         device=args.device,
         manifest_id=manifest_id,
+        compile_model=args.compile,
     )
     start_cursor = trainer.restore_if_available(resume=args.resume)
     if start_cursor != (0, 0):
@@ -242,6 +253,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
         exclude_fingerprints=exclude_fps,
         start_chunk=start_cursor,
         num_workers=effective_workers,
+        reverse_shards=args.reverse_shards,
     )
     loader = RingShuffleDataLoader(
         ds,
@@ -412,6 +424,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--num-workers", type=int, default=None, help="覆盖配置中的多进程解码 worker 数"
     )
     p_bm.add_argument("--prefetch-batches", type=int, default=4, help="后台异步预取批次数")
+    p_bm.add_argument(
+        "--compile", action="store_true", help="CUDA 下启用 torch.compile(dynamic=True)"
+    )
+    p_bm.add_argument("--reverse-shards", action="store_true", help="倒序读取 Parquet 分片")
     p_bm.set_defaults(func=_cmd_benchmark)
 
     # 3. train
@@ -430,6 +446,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--num-workers", type=int, default=None, help="覆盖配置中的多进程解码 worker 数"
     )
     p_tr.add_argument("--prefetch-batches", type=int, default=4, help="后台异步预取批次数")
+    p_tr.add_argument(
+        "--compile", action="store_true", help="CUDA 下启用 torch.compile(dynamic=True)"
+    )
+    p_tr.add_argument("--reverse-shards", action="store_true", help="倒序读取 Parquet 分片")
+    p_tr.add_argument("--total-steps", type=int, default=None, help="覆盖配置中的 total_steps")
     p_tr.set_defaults(func=_cmd_train)
 
     # 4. eval
