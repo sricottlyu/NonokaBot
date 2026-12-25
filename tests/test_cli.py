@@ -451,3 +451,183 @@ def test_cli_eval_opponent_checkpoint_2v2_smoke(
     out = json.loads(capsys.readouterr().out)
     assert out["mode"] == "2v2"
     assert out["num_games"] == 2
+
+
+def test_cli_build_manifest_eval_val_and_init_weights(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """验证 build-manifest、eval-val 跨版本同尺评估以及 train --shards/--init-weights。"""
+    import random
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import yaml
+    from riichienv import GameRule, RiichiEnv
+
+    def _make_pq(path: Path, seeds: list[int]) -> None:
+        rows = []
+        for s in seeds:
+            rng = random.Random(s)
+            env = RiichiEnv(
+                game_mode="4p-red-half",
+                rule=GameRule.default_tenhou(),
+                seed=s,
+                validate_actions=True,
+            )
+            od = env.reset()
+            while not env.done():
+                acts = {pid: rng.choice(obs.legal_actions()) for pid, obs in od.items()}
+                od = env.step(acts)
+            rows.append(
+                {
+                    "game_id": f"cli_{s}",
+                    "source": "nanfeng",
+                    "kyoku_first": 0,
+                    "aka_flag": True,
+                    "events": "\n".join(json.dumps(e) for e in env.mjai_log),
+                }
+            )
+        pq.write_table(pa.Table.from_pylist(rows), path)
+
+    data_dir = tmp_path / "raw"
+    data_dir.mkdir()
+    _make_pq(data_dir / "tenhou-00000.parquet", [201, 202])
+    _make_pq(data_dir / "tenhou-new-00000.parquet", [203, 204])
+    mdir = tmp_path / "manifests_v2"
+
+    assert (
+        main(
+            [
+                "build-manifest",
+                "--data-dir",
+                str(data_dir),
+                "--shards",
+                "new:0,base:0",
+                "--manifest-dir",
+                str(mdir),
+                "--val-count",
+                "1",
+                "--test-count",
+                "1",
+                "--stratified",
+                "--export-parquets",
+            ]
+        )
+        == 0
+    )
+    val_pq = mdir / "val_games.parquet"
+    test_pq = mdir / "test_games.parquet"
+    assert val_pq.exists() and test_pq.exists()
+
+    # 分别创建 v1 与 v2 模型存档并用 eval-val 对同一 val_games.parquet 评分
+    cfg_v1 = ModelConfig(
+        preset="tiny_v1",
+        feature_version="v1",
+        in_channels=146,
+        channels=32,
+        num_blocks=2,
+        num_attn_layers=1,
+        attn_heads=4,
+    )
+    cfg_v2 = ModelConfig(
+        preset="tiny_v2",
+        feature_version="v2",
+        in_channels=174,
+        channels=32,
+        num_blocks=2,
+        num_attn_layers=1,
+        attn_heads=4,
+        value_dropout=0.2,
+    )
+    ck_v1 = tmp_path / "v1.pt"
+    ck_v2 = tmp_path / "v2.pt"
+    save_checkpoint_atomic(
+        ck_v1,
+        {"model_state": RiichiResNet(cfg_v1).state_dict(), "model_cfg": cfg_v1.__dict__},
+    )
+    save_checkpoint_atomic(
+        ck_v2,
+        {"model_state": RiichiResNet(cfg_v2).state_dict(), "model_cfg": cfg_v2.__dict__},
+    )
+    capsys.readouterr()
+
+    rc1 = main(
+        [
+            "eval-val",
+            "--checkpoint",
+            str(ck_v1),
+            "--val-parquet",
+            str(val_pq),
+            "--num-workers",
+            "0",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc1 == 0
+    out_v1 = json.loads(capsys.readouterr().out)
+    assert out_v1["feature_version"] == "v1" and out_v1["num_samples"] > 0
+
+    rc2 = main(
+        [
+            "eval-val",
+            "--checkpoint",
+            str(ck_v2),
+            "--val-parquet",
+            str(val_pq),
+            "--num-workers",
+            "0",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc2 == 0
+    out_v2 = json.loads(capsys.readouterr().out)
+    assert out_v2["feature_version"] == "v2" and out_v2["num_samples"] == out_v1["num_samples"]
+
+    # 验证 train --shards --init-weights 在无 latest.pt 时热启动成功
+    m_cfg = tmp_path / "mv2.yaml"
+    m_cfg.write_text(yaml.safe_dump(cfg_v2.__dict__), encoding="utf-8")
+    t_cfg = tmp_path / "tv2.yaml"
+    t_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "tier": "v2_smoke",
+                "batch_size": 16,
+                "ring_buffer_size": 32,
+                "precision": "fp32",
+                "ema_decay": 0.99,
+                "value_weight": 0.12,
+                "num_workers": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "train",
+                "--data-dir",
+                str(data_dir),
+                "--shards",
+                "new:0,base:0",
+                "--model-config",
+                str(m_cfg),
+                "--train-config",
+                str(t_cfg),
+                "--manifest-dir",
+                str(mdir),
+                "--init-weights",
+                str(ck_v2),
+                "--save-dir",
+                str(tmp_path / "cd_ckpt"),
+                "--log-dir",
+                str(tmp_path / "cd_tb"),
+                "--total-steps",
+                "1",
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )

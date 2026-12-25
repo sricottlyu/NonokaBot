@@ -57,6 +57,7 @@ class PlayerPublicState:
     river_decay: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
     river_aka: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
     river_tedashi: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
+    river_tedashi_decay: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
     # 现物标记：自家弃牌以及立直宣言后全场弃过的牌均为 100% 安全牌
     genbutsu: np.ndarray = field(default_factory=lambda: np.zeros(34, dtype=np.float32))
     riichi_declared: bool = False
@@ -90,6 +91,8 @@ class IncrementalBoardState:
         self.players: list[PlayerPublicState] = [PlayerPublicState() for _ in range(4)]
         # 记录已被吃/碰/大明杠从牌河中鸣走的牌张计数，汇总未见余量时扣除以免重复计入
         self.called_from_river_counts: np.ndarray = np.zeros(34, dtype=np.float32)
+        # 记录任一家已立直后全场打出的牌种（供 v2 防守特征使用）
+        self.riichi_post_discards: np.ndarray = np.zeros(34, dtype=np.float32)
 
         # 当前响应目标牌信息（鸣牌/荣和/抢杠窗口有效，摸牌回合自动清空）
         self.last_offered_tile: int | None = None
@@ -114,6 +117,7 @@ class IncrementalBoardState:
         self.remaining_draws = 70
         self.players = [PlayerPublicState() for _ in range(4)]
         self.called_from_river_counts = np.zeros(34, dtype=np.float32)
+        self.riichi_post_discards = np.zeros(34, dtype=np.float32)
         self.last_offered_tile = None
         self.last_offered_aka = False
         self.last_offered_actor = None
@@ -144,11 +148,15 @@ class IncrementalBoardState:
             ps.river_counts[t34] += 1
             ps.river_decay *= _RIVER_DECAY
             ps.river_decay[t34] = 1.0
+            ps.river_tedashi_decay *= _RIVER_DECAY
             if is_aka:
                 ps.river_aka[t34] = 1.0
             if is_tedashi:
                 ps.river_tedashi[t34] = 1.0
+                ps.river_tedashi_decay[t34] = 1.0
                 ps.last_tedashi = t34
+            if any(p.riichi_declared for p in self.players):
+                self.riichi_post_discards[t34] = 1.0
             # 弃牌对该玩家自身及所有已宣言立直的玩家均为现物
             ps.genbutsu[t34] = 1.0
             for other in self.players:

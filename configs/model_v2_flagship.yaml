@@ -1,0 +1,11 @@
+# v2 旗舰监督学习模型配置（约 36M 参数，174 通道）
+preset: v2_flagship
+feature_version: v2
+in_channels: 174
+num_actions: 84
+channels: 384
+num_blocks: 28
+num_attn_layers: 4
+attn_heads: 8
+dropout: 0.05
+value_dropout: 0.20

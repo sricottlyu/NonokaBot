@@ -1,0 +1,11 @@
+# v2 对照基座模型配置（约 11M 参数，174 通道）
+preset: v2_base
+feature_version: v2
+in_channels: 174
+num_actions: 84
+channels: 256
+num_blocks: 16
+num_attn_layers: 2
+attn_heads: 8
+dropout: 0.05
+value_dropout: 0.20

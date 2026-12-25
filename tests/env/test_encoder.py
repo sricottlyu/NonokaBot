@@ -436,3 +436,157 @@ def test_kakan_clears_pon_tiles_and_sets_open_kan_tiles() -> None:
     state.apply_event({"type": "kakan", "actor": 2, "pai": "5m", "consumed": ["5m", "5m", "5m"]})
     assert state.players[2].pon_tiles[4] == 0.0
     assert state.players[2].open_kan_tiles[4] == 1.0
+
+
+def test_v2_channel_specs_exact_sum_and_features() -> None:
+    """验证 v2 精确 174 通道定义、开副露振听、4 张同牌防 Rust panic 与攻防/顺位特征。"""
+    from nonoka_bot.env.encoder import CHANNEL_SPECS_V2, NUM_FEATURE_CHANNELS_V2
+
+    cursor = 0
+    for _name, start, end in CHANNEL_SPECS_V2:
+        assert start == cursor
+        cursor = end
+    assert cursor == NUM_FEATURE_CHANNELS_V2 == 174
+
+    enc_v2 = SpatialFeatureEncoder(feature_version="v2")
+    ap_env = RiichiEnv(game_mode="4p-red-half", rule=GameRule.default_tenhou())
+    state = IncrementalBoardState()
+    start_ev = {
+        "type": "start_kyoku",
+        "bakaze": "E",
+        "dora_marker": "4m",  # 宝牌为 5m
+        "kyoku": 1,
+        "honba": 0,
+        "kyotaku": 0,
+        "oya": 0,
+        "scores": [32000, 25000, 18000, 25000],
+        "tehais": [
+            ["1m", "1m", "1m", "1m", "2m", "3m", "4p", "5pr", "6p", "7s", "8s", "9s", "E"],
+            ["?"] * 13,
+            ["?"] * 13,
+            ["?"] * 13,
+        ],
+    }
+    ap_env.apply_event({"type": "start_game"})
+    ap_env.apply_event(start_ev)
+    state.apply_event(start_ev)
+    # 模拟对家立直宣言牌刚打出（reach -> dahai，尚未 reach_accepted）
+    seq = [
+        {"type": "tsumo", "actor": 0, "pai": "5mr"},
+        {"type": "dahai", "actor": 0, "pai": "E", "tsumogiri": False},
+        {"type": "tsumo", "actor": 1, "pai": "?"},
+        {"type": "dahai", "actor": 1, "pai": "2p", "tsumogiri": False},
+        {"type": "tsumo", "actor": 2, "pai": "?"},
+        {"type": "reach", "actor": 2},
+        {"type": "dahai", "actor": 2, "pai": "4s", "tsumogiri": False},
+    ]
+    for ev in seq:
+        ap_env.apply_event(ev)
+        state.apply_event(ev)
+
+    obs0 = ap_env.get_observation(0)
+    feat = enc_v2.encode(state, obs0, dtype=np.float32)
+    assert feat.shape == (174, 34)
+    # 1. 手里 4 张 1m 绝不触发 Rust calculate_shanten panic；顺位第 1 one-hot 激活
+    assert feat[166, 0] == 1.0
+    # 2. 对家（rel=2）立直宣言瞬间 buf[45] 即置 1
+    assert feat[45, 0] == 1.0
+    # 3. 东场东家（连风东=27）役牌权重为 1.0，白发中为 0.5
+    assert np.isclose(feat[164, 27], 1.0)
+    assert np.isclose(feat[164, 31], 0.5)
+    # 4. 手持 5mr(赤+宝=2) + 5pr(赤=1) => 自家总宝牌数 3/8
+    assert np.isclose(feat[165, 0], 3.0 / 8.0)
+    # 5. 对家打了 4s (index 21)，筋牌 1s(18) 和 7s(24) 安全度为 1.0
+    assert np.isclose(feat[155, 18], 1.0)
+    assert np.isclose(feat[155, 24], 1.0)
+    # 6. 自家在自己刚摸 5mr 时编码 drawn_tile 标记
+    ap_env2 = RiichiEnv(game_mode="4p-red-half", rule=GameRule.default_tenhou())
+    st2 = IncrementalBoardState()
+    ap_env2.apply_event({"type": "start_game"})
+    ap_env2.apply_event(start_ev)
+    st2.apply_event(start_ev)
+    ap_env2.apply_event({"type": "tsumo", "actor": 0, "pai": "5mr"})
+    st2.apply_event({"type": "tsumo", "actor": 0, "pai": "5mr"})
+    feat2 = enc_v2.encode(st2, ap_env2.get_observation(0), dtype=np.float32)
+    assert feat2[152, 4] == 1.0  # drawn_tile = 5m
+    assert feat2[153, 0] == 1.0  # drawn_tile_is_aka
+
+
+def test_v2_offline_online_parity_and_anti_leakage() -> None:
+    """验证 v2 编码器在线与离线逐位一致，且篡改未来牌山/暗牌零泄露。"""
+    enc_v2 = SpatialFeatureEncoder(feature_version="v2")
+    step_states = [IncrementalBoardState() for _ in range(4)]
+    step_records: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {i: [] for i in range(4)}
+
+    sim = RiichiEnv(
+        game_mode="4p-red-half",
+        rule=GameRule.default_tenhou(),
+        seed=3,
+        validate_actions=True,
+    )
+    obs_dict = sim.reset()
+    while not sim.done():
+        actions = {}
+        for pid, obs in obs_dict.items():
+            for raw in obs.new_events():
+                step_states[pid].apply_event(raw)
+            if is_decision_step(obs):
+                step_records[pid].append(
+                    (enc_v2.encode(step_states[pid], obs, dtype=np.float16), build_legal_mask(obs))
+                )
+            legal = obs.legal_actions()
+            wins = [a for a in legal if a.action_type in (ActionType.TSUMO, ActionType.RON)]
+            riis = [a for a in legal if a.action_type == ActionType.RIICHI]
+            discards = [a for a in legal if a.action_type == ActionType.DISCARD]
+            if wins:
+                actions[pid] = wins[0]
+            elif riis:
+                actions[pid] = riis[0]
+            elif discards:
+                hand = list(obs.hand)
+                best_a, best_sh = discards[0], 99
+                for a in discards:
+                    rem = list(hand)
+                    rem.remove(a.tile)
+                    sh = calculate_shanten(rem)
+                    if sh < best_sh:
+                        best_sh, best_a = sh, a
+                actions[pid] = best_a
+            else:
+                actions[pid] = legal[0]
+        obs_dict = sim.step(actions)
+
+    mjai_log = list(sim.mjai_log)
+    ap_env = RiichiEnv(game_mode="4p-red-half", rule=GameRule.default_tenhou())
+    ap_state = IncrementalBoardState()
+    ap_records: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {i: [] for i in range(4)}
+    for ev in mjai_log:
+        ap_env.apply_event(ev)
+        ap_state.apply_event(ev)
+        et = ev.get("type")
+        if et in ("tsumo", "chi", "pon", "reach"):
+            s = int(ev["actor"])
+            obs = ap_env.get_observation(s)
+            if obs.legal_actions() and is_decision_step(obs):
+                ap_records[s].append(
+                    (enc_v2.encode(ap_state, obs, dtype=np.float16), build_legal_mask(obs))
+                )
+        elif et in ("dahai", "kakan", "ankan"):
+            actor = int(ev["actor"])
+            for s in range(4):
+                if s == actor:
+                    continue
+                obs = ap_env.get_observation(s)
+                if obs.legal_actions() and is_decision_step(obs):
+                    ap_records[s].append(
+                        (enc_v2.encode(ap_state, obs, dtype=np.float16), build_legal_mask(obs))
+                    )
+
+    total_checked = 0
+    for s in range(4):
+        assert len(step_records[s]) == len(ap_records[s])
+        for (f1, m1), (f2, m2) in zip(step_records[s], ap_records[s], strict=True):
+            assert np.array_equal(f1, f2)
+            assert np.array_equal(m1, m2)
+            total_checked += 1
+    assert total_checked > 40

@@ -85,3 +85,45 @@ def test_shanten_heuristic_beats_random_in_20_games() -> None:
 
     avg_rank = sum(shanten_ranks) / len(shanten_ranks)
     assert avg_rank < 2.0, f"向听基线 20 局均顺应 < 2.0，实测 {avg_rank:.3f}"
+
+
+def test_v1_and_v2_neural_agents_play_mixed_2v2_cleanly(tmp_path: Path) -> None:
+    """验证 v1(146ch) 与 v2(174ch) 存档可自动路由编码器并同场打完 2v2 半庄。"""
+    cfg_v1 = ModelConfig(
+        preset="tiny_v1",
+        feature_version="v1",
+        in_channels=146,
+        channels=32,
+        num_blocks=2,
+        num_attn_layers=1,
+        attn_heads=4,
+    )
+    cfg_v2 = ModelConfig(
+        preset="tiny_v2",
+        feature_version="v2",
+        in_channels=174,
+        channels=32,
+        num_blocks=2,
+        num_attn_layers=1,
+        attn_heads=4,
+        value_dropout=0.2,
+    )
+    p_v1 = tmp_path / "v1.pt"
+    p_v2 = tmp_path / "v2.pt"
+    save_checkpoint_atomic(
+        p_v1, {"model_state": RiichiResNet(cfg_v1).state_dict(), "model_cfg": cfg_v1.__dict__}
+    )
+    save_checkpoint_atomic(
+        p_v2, {"model_state": RiichiResNet(cfg_v2).state_dict(), "model_cfg": cfg_v2.__dict__}
+    )
+
+    ag_v1 = NeuralAgent.from_checkpoint(p_v1, device="cpu", seed=1)
+    ag_v2 = NeuralAgent.from_checkpoint(p_v2, device="cpu", seed=2)
+    assert ag_v1._encoder.feature_version == "v1"
+    assert ag_v2._encoder.feature_version == "v2"
+
+    ranks = _play_hanchan(
+        [ag_v1.clone(10), ag_v2.clone(11), ag_v1.clone(12), ag_v2.clone(13)],
+        seed=777,
+    )
+    assert sorted(ranks) == [1, 2, 3, 4]

@@ -1,12 +1,15 @@
 """NonokaBot 统一命令行入口（nonoka）。
 
 子命令：
-- download : 下载天凤凤凰桌 Parquet 分片并可选构建全局冻结去重划分清单
-- benchmark: 实测端到端数据解码与 GPU 训练绝对吞吐量（含 CU 耗时预测）
-- train    : 运行微块精确一次恢复的监督学习训练循环
-- eval     : 运行同牌山四座位轮换竞技场
-- analyze  : 对 MJAI .jsonl（或兼容雀魂预设）牌谱执行逐打客观分层复盘
-- mjai-bot : 启动本地标准 MJAI v1 stdin/stdout Bot
+- download       : 按命名分片列表（支持全量 24 分片）下载天凤凤凰桌 Parquet 分片
+- build-manifest : 从已下载分片分层抽样并导出独立 val_games.parquet / test_games.parquet
+- cache          : 将训练集 Parquet 预解码为紧凑 zstd 缓存分片（绑定 manifest_id 与特征版本）
+- benchmark      : 实测端到端数据解码与 GPU 训练绝对吞吐量（含 CU 耗时预测）
+- train          : 运行微块精确一次恢复的监督学习训练循环（支持 EMA 与 --init-weights）
+- eval-val       : 在独立验证集 Parquet 上对任意新老版本存档做同尺离线评估
+- eval           : 运行同牌山四座位轮换竞技场（支持 --opponent-checkpoint 干净 2v2 对决）
+- analyze        : 对 MJAI .jsonl（或兼容雀魂预设）牌谱执行逐打客观分层复盘
+- mjai-bot       : 启动本地标准 MJAI v1 stdin/stdout Bot
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ import torch
 from nonoka_bot.agents import NeuralAgent, RandomBaselineAgent, ShantenHeuristicAgent
 from nonoka_bot.agents import mjai_adapter as mjai_adapter_mod
 from nonoka_bot.benchmark import run_throughput_benchmark
-from nonoka_bot.config import TrainConfig, load_model_config, load_train_config
+from nonoka_bot.config import ModelConfig, TrainConfig, load_model_config, load_train_config
 from nonoka_bot.data.compact_cache import (
     CompactZstdIterableDataset,
     load_cache_metadata,
@@ -31,7 +34,12 @@ from nonoka_bot.data.compact_cache import (
 )
 from nonoka_bot.data.dataset import MahjongChunkIterableDataset, RingShuffleDataLoader
 from nonoka_bot.data.dedup import build_split_manifests, load_manifest_id, load_split_exclusions
-from nonoka_bot.data.downloader import download_parquet_shards
+from nonoka_bot.data.downloader import (
+    download_parquet_shards,
+    parse_shard_spec,
+    resolve_local_shard_file,
+)
+from nonoka_bot.env.encoder import feature_channels_for_version
 from nonoka_bot.eval import (
     analyze_replay,
     export_report_json,
@@ -39,25 +47,13 @@ from nonoka_bot.eval import (
     run_duplicate_wall_arena,
 )
 from nonoka_bot.models.riichi_resnet import RiichiResNet
-from nonoka_bot.training.trainer import Trainer
-
-
-def _parse_shard_spec(spec: str) -> list[int]:
-    """解析分片范围字符串，例如 '0-0'、'0,2,5' 或 '0-3,6'。"""
-    indices: list[int] = []
-    for part in spec.split(","):
-        token = part.strip()
-        if not token:
-            continue
-        if "-" in token:
-            start_s, end_s = token.split("-", maxsplit=1)
-            start, end = int(start_s), int(end_s)
-            if end < start:
-                raise ValueError(f"非法的分片区间: {token}")
-            indices.extend(range(start, end + 1))
-        else:
-            indices.append(int(token))
-    return sorted(set(indices))
+from nonoka_bot.training.checkpoint import load_checkpoint
+from nonoka_bot.training.trainer import (
+    Trainer,
+    configure_amp,
+    enable_cuda_fast_math,
+    evaluate_model_on_loader,
+)
 
 
 def _resolve_device(device: str) -> torch.device:
@@ -73,10 +69,23 @@ def _find_parquets(data_dir: Path) -> list[Path]:
     return files
 
 
+def _resolve_named_parquets(data_dir: Path, shards_spec: str) -> list[Path]:
+    """按 --shards 描述的精确先后顺序解析本地目录中的 Parquet 文件。"""
+    names = parse_shard_spec(shards_spec)
+    paths: list[Path] = []
+    for name in names:
+        found = resolve_local_shard_file(data_dir, name)
+        if found is None:
+            raise FileNotFoundError(f"在 {data_dir} 中未找到显式指定的分片文件: {name}")
+        paths.append(found)
+    return paths
+
+
 def _resolve_training_shard_paths(
     data_dir: Path,
     train_cfg: TrainConfig,
     *,
+    shards_spec: str = "",
     reverse_shards: bool = False,
 ) -> list[Path]:
     """解析有序的训练分片文件列表，作为数据集构建与断点校验的唯一真值。"""
@@ -88,9 +97,13 @@ def _resolve_training_shard_paths(
                 "请先运行 `nonoka cache --data-dir <parquet_dir> --out-dir <cache_dir>`"
             )
         return zst_files
+    if shards_spec.strip():
+        parquet_paths = _resolve_named_parquets(data_dir, shards_spec)
+        if reverse_shards:
+            parquet_paths = list(reversed(parquet_paths))
+        return parquet_paths
     parquet_paths = _find_parquets(data_dir)
     if reverse_shards:
-        # 倒序读取分片，优先使用较新的凤凰桌牌谱；验证集仍单独从默认顺序分片加载
         parquet_paths = list(reversed(parquet_paths))
     return parquet_paths
 
@@ -99,10 +112,12 @@ def _build_training_dataset(
     data_dir: Path,
     train_cfg: TrainConfig,
     *,
+    feature_version: str = "v1",
     exclude_game_ids: set[str] | None = None,
     exclude_fingerprints: set[str] | None = None,
     start_chunk: tuple[int, int] = (0, 0),
     num_workers: int | None = None,
+    shards_spec: str = "",
     reverse_shards: bool = False,
     shard_paths: list[Path] | None = None,
 ) -> MahjongChunkIterableDataset | CompactZstdIterableDataset:
@@ -113,6 +128,7 @@ def _build_training_dataset(
         else _resolve_training_shard_paths(
             data_dir,
             train_cfg,
+            shards_spec=shards_spec,
             reverse_shards=reverse_shards,
         )
     )
@@ -127,13 +143,14 @@ def _build_training_dataset(
         start_chunk=start_chunk,
         desync_abort_ratio=train_cfg.desync_abort_ratio,
         num_workers=effective_workers,
+        feature_version=feature_version,
     )
 
 
 def _cmd_download(args: argparse.Namespace) -> int:
-    indices = _parse_shard_spec(args.shards)
+    shard_names = parse_shard_spec(args.shards)
     dest_dir = Path(args.dest)
-    paths = download_parquet_shards(indices, dest_dir=dest_dir)
+    paths = download_parquet_shards(shard_names, dest_dir=dest_dir)
     print(f"已准备 {len(paths)} 个 Parquet 分片 -> {dest_dir}")
     if args.build_manifest:
         mdir = Path(args.manifest_dir)
@@ -144,6 +161,8 @@ def _cmd_download(args: argparse.Namespace) -> int:
             test_count=args.test_count,
             seed=args.seed,
             overwrite=args.force_rebuild_manifest,
+            stratified=args.stratified,
+            export_parquets=args.export_parquets,
         )
         mid = load_manifest_id(mdir)
         action = "已强制重建" if args.force_rebuild_manifest else "已准备（默认复用已有）"
@@ -151,8 +170,35 @@ def _cmd_download(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_build_manifest(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir)
+    if args.shards.strip():
+        paths = _resolve_named_parquets(data_dir, args.shards)
+    else:
+        paths = _find_parquets(data_dir)
+    mdir = Path(args.manifest_dir)
+    out = build_split_manifests(
+        paths,
+        output_dir=mdir,
+        val_count=args.val_count,
+        test_count=args.test_count,
+        seed=args.seed,
+        overwrite=args.force_rebuild_manifest,
+        stratified=args.stratified,
+        export_parquets=args.export_parquets,
+    )
+    mid = load_manifest_id(mdir)
+    print(f"冻结划分清单已就绪 (manifest_id={mid}): {out}")
+    return 0
+
+
 def _cmd_cache(args: argparse.Namespace) -> int:
-    parquets = _find_parquets(Path(args.data_dir))
+    data_dir = Path(args.data_dir)
+    parquets = (
+        _resolve_named_parquets(data_dir, args.shards)
+        if args.shards.strip()
+        else _find_parquets(data_dir)
+    )
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     exclude_game_ids: set[str] = set()
@@ -174,12 +220,15 @@ def _cmd_cache(args: argparse.Namespace) -> int:
             "后续不可直接用于 `nonoka train --manifest-dir`。",
             flush=True,
         )
+    feature_version = str(args.feature_version)
+    in_channels = feature_channels_for_version(feature_version)
     ds = MahjongChunkIterableDataset(
         parquet_paths=parquets,
         exclude_game_ids=exclude_game_ids,
         exclude_fingerprints=exclude_fps,
         chunk_size_games=args.chunk_size_games,
         num_workers=args.num_workers,
+        feature_version=feature_version,
     )
     total_samples = 0
     cache_shard_names: list[str] = []
@@ -197,10 +246,12 @@ def _cmd_cache(args: argparse.Namespace) -> int:
         cache_shards=cache_shard_names,
         chunk_size_games=args.chunk_size_games,
         total_samples=total_samples,
+        feature_version=feature_version,
+        in_channels=in_channels,
     )
     print(
         f"已生成 {len(cache_shard_names)} 个 zstd 缓存分片（共 {total_samples} 条样本，"
-        f"manifest_id={manifest_id or 'none'}）-> {out_dir}"
+        f"feature_version={feature_version}, manifest_id={manifest_id or 'none'}）-> {out_dir}"
     )
     return 0
 
@@ -213,7 +264,9 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     ds = _build_training_dataset(
         Path(args.data_dir),
         train_cfg,
+        feature_version=model_cfg.feature_version,
         num_workers=args.num_workers,
+        shards_spec=args.shards,
         reverse_shards=args.reverse_shards,
     )
     loader = RingShuffleDataLoader(
@@ -254,6 +307,67 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_val_batches(
+    *,
+    data_dir: Path,
+    manifest_dir: Path | None,
+    val_fps: set[str],
+    val_max_games: int | None,
+    train_cfg: TrainConfig,
+    feature_version: str,
+    effective_workers: int,
+) -> list | None:
+    """优先从独立冻结的 val_games.parquet 加载验证集；否则回退到扫描 data_dir。"""
+    if manifest_dir is not None:
+        standalone_val = manifest_dir / "val_games.parquet"
+        if standalone_val.exists():
+            max_g = val_max_games if (val_max_games is not None and val_max_games > 0) else None
+            chunk_g = min(train_cfg.chunk_size_games, max_g or 200)
+            val_ds = MahjongChunkIterableDataset(
+                parquet_paths=[standalone_val],
+                max_games=max_g,
+                chunk_size_games=max(1, chunk_g),
+                desync_abort_ratio=train_cfg.desync_abort_ratio,
+                num_workers=effective_workers,
+                feature_version=feature_version,
+            )
+            val_loader = RingShuffleDataLoader(
+                val_ds,
+                batch_size=train_cfg.batch_size,
+                buffer_size=train_cfg.batch_size,
+                prefetch_batches=0,
+            )
+            batches = list(val_loader)
+            print(
+                f"已从独立 val_games.parquet 预加载验证集: {len(batches)} 批次"
+                f"（max_games={max_g or 'all'}）",
+                flush=True,
+            )
+            return batches
+
+    legacy_max = 150 if val_max_games is None else val_max_games
+    if val_fps and legacy_max > 0 and not train_cfg.use_compact_cache:
+        val_ds = MahjongChunkIterableDataset(
+            parquet_paths=_find_parquets(data_dir),
+            include_fingerprints=val_fps,
+            max_games=legacy_max,
+            chunk_size_games=min(train_cfg.chunk_size_games, legacy_max),
+            desync_abort_ratio=train_cfg.desync_abort_ratio,
+            num_workers=effective_workers,
+            feature_version=feature_version,
+        )
+        val_loader = RingShuffleDataLoader(
+            val_ds,
+            batch_size=train_cfg.batch_size,
+            buffer_size=train_cfg.batch_size,
+            prefetch_batches=0,
+        )
+        batches = list(val_loader)
+        print(f"已预加载验证集: {len(batches)} 批次", flush=True)
+        return batches
+    return None
+
+
 def _cmd_train(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir)
     model_cfg = load_model_config(Path(args.model_config))
@@ -261,12 +375,19 @@ def _cmd_train(args: argparse.Namespace) -> int:
     if args.total_steps is not None:
         train_cfg = dataclasses.replace(train_cfg, total_steps=args.total_steps)
 
+    expected_ch = feature_channels_for_version(model_cfg.feature_version)
+    if model_cfg.in_channels != expected_ch:
+        raise ValueError(
+            f"模型配置 in_channels={model_cfg.in_channels} 与 "
+            f"feature_version={model_cfg.feature_version} (需要 {expected_ch}) 不匹配"
+        )
+
     exclude_game_ids: set[str] = set()
     exclude_fps: set[str] = set()
     val_fps: set[str] = set()
     manifest_id = ""
-    if args.manifest_dir:
-        mdir = Path(args.manifest_dir)
+    mdir: Path | None = Path(args.manifest_dir) if args.manifest_dir else None
+    if mdir is not None:
         val_manifest = mdir / "val_manifest.json"
         test_manifest = mdir / "test_manifest.json"
         manifest_files = [p for p in (val_manifest, test_manifest) if p.exists()]
@@ -280,6 +401,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
     if train_cfg.use_compact_cache:
         cache_meta = load_cache_metadata(data_dir)
         cache_mid = str(cache_meta.get("manifest_id", "")) if cache_meta else ""
+        cache_fv = str(cache_meta.get("feature_version", "v1")) if cache_meta else ""
         if manifest_id:
             if cache_meta is None:
                 raise ValueError(
@@ -300,10 +422,15 @@ def _cmd_train(args: argparse.Namespace) -> int:
                 )
         elif cache_mid:
             manifest_id = cache_mid
+        if cache_meta is not None and cache_fv != model_cfg.feature_version:
+            raise ValueError(
+                f"zstd 缓存的特征版本 ({cache_fv}) 与当前模型 ({model_cfg.feature_version}) 不一致"
+            )
 
     train_shard_paths = _resolve_training_shard_paths(
         data_dir,
         train_cfg,
+        shards_spec=args.shards,
         reverse_shards=args.reverse_shards,
     )
     model = RiichiResNet(model_cfg)
@@ -320,6 +447,9 @@ def _cmd_train(args: argparse.Namespace) -> int:
     start_cursor = trainer.restore_if_available(resume=args.resume)
     if start_cursor != (0, 0):
         print(f"已从断点恢复，继续微块游标: {start_cursor}")
+    elif args.init_weights:
+        trainer.load_init_weights(Path(args.init_weights))
+        print(f"已从初始权重热启动（新优化器与新进度）: {args.init_weights}")
 
     effective_workers = (
         train_cfg.num_workers if args.num_workers is None else int(args.num_workers)
@@ -327,10 +457,12 @@ def _cmd_train(args: argparse.Namespace) -> int:
     ds = _build_training_dataset(
         data_dir,
         train_cfg,
+        feature_version=model_cfg.feature_version,
         exclude_game_ids=exclude_game_ids,
         exclude_fingerprints=exclude_fps,
         start_chunk=start_cursor,
         num_workers=effective_workers,
+        shards_spec=args.shards,
         reverse_shards=args.reverse_shards,
         shard_paths=train_shard_paths,
     )
@@ -341,25 +473,15 @@ def _cmd_train(args: argparse.Namespace) -> int:
         prefetch_batches=args.prefetch_batches,
     )
 
-    val_batches: list | None = None
-    if val_fps and args.val_max_games > 0 and not train_cfg.use_compact_cache:
-        val_ds = MahjongChunkIterableDataset(
-            parquet_paths=_find_parquets(data_dir),
-            include_fingerprints=val_fps,
-            max_games=args.val_max_games,
-            chunk_size_games=min(train_cfg.chunk_size_games, args.val_max_games),
-            desync_abort_ratio=train_cfg.desync_abort_ratio,
-            num_workers=effective_workers,
-        )
-        val_loader = RingShuffleDataLoader(
-            val_ds,
-            batch_size=train_cfg.batch_size,
-            buffer_size=train_cfg.batch_size,
-            prefetch_batches=0,
-        )
-        # 一次性预加载验证集批次到内存，避免每次验证重复从头扫描并解码 Parquet
-        val_batches = list(val_loader)
-        print(f"已预加载验证集: {len(val_batches)} 批次", flush=True)
+    val_batches = _resolve_val_batches(
+        data_dir=data_dir,
+        manifest_dir=mdir,
+        val_fps=val_fps,
+        val_max_games=args.val_max_games,
+        train_cfg=train_cfg,
+        feature_version=model_cfg.feature_version,
+        effective_workers=effective_workers,
+    )
 
     best_path = trainer.fit(
         train_loader=loader,
@@ -368,6 +490,54 @@ def _cmd_train(args: argparse.Namespace) -> int:
         stop_after_chunks=args.stop_after_chunks,
     )
     print(f"训练结束，存档路径: {best_path}")
+    return 0
+
+
+def _cmd_eval_val(args: argparse.Namespace) -> int:
+    device = _resolve_device(args.device)
+    enable_cuda_fast_math(device)
+    ckpt_path = Path(args.checkpoint)
+    ckpt = load_checkpoint(ckpt_path, device=device)
+    model_cfg = ModelConfig(**ckpt["model_cfg"])
+    model = RiichiResNet(model_cfg).to(device)
+    model.load_state_dict(ckpt["model_state"])
+    model.eval()
+
+    precision = "bf16" if device.type == "cuda" else "fp32"
+    amp_enabled, amp_dtype, _scaler = configure_amp(device, precision)
+    max_g = args.max_games if (args.max_games is not None and args.max_games > 0) else None
+    val_ds = MahjongChunkIterableDataset(
+        parquet_paths=[Path(args.val_parquet)],
+        max_games=max_g,
+        chunk_size_games=max(1, min(200, max_g or 200)),
+        num_workers=args.num_workers,
+        feature_version=model_cfg.feature_version,
+    )
+    val_loader = RingShuffleDataLoader(
+        val_ds,
+        batch_size=args.batch_size,
+        buffer_size=args.batch_size,
+        prefetch_batches=0,
+    )
+    metrics, total_samples = evaluate_model_on_loader(
+        model,
+        val_loader,
+        device,
+        amp_enabled=amp_enabled,
+        amp_dtype=amp_dtype,
+        value_weight=args.value_weight,
+        return_sample_count=True,
+    )
+    payload = {
+        "checkpoint": str(ckpt_path),
+        "val_parquet": str(args.val_parquet),
+        "feature_version": model_cfg.feature_version,
+        "global_step": int(ckpt.get("global_step", 0)),
+        "is_ema": bool(ckpt.get("is_ema", False)),
+        "num_samples": int(total_samples),
+        **metrics,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -459,7 +629,7 @@ def _cmd_mjai_bot(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构建 nonoka 根命令行解析器与 6 个子命令。"""
+    """构建 nonoka 根命令行解析器与全部子命令。"""
     parser = argparse.ArgumentParser(
         prog="nonoka",
         description="NonokaBot 四人立直麻将 AI 训练、评测与复盘统一 CLI",
@@ -467,14 +637,23 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # 1. download
-    p_dl = sub.add_parser("download", help="下载天凤凤凰桌 Parquet 分片并可选构建去重划分清单")
-    p_dl.add_argument("--shards", type=str, default="0-0", help="分片索引，如 0-0 / 0,1,2 / 0-23")
+    p_dl = sub.add_parser("download", help="按命名分片下载天凤凤凰桌 Parquet 分片")
+    p_dl.add_argument(
+        "--shards",
+        type=str,
+        default="0-0",
+        help="分片列表，如 0-0 / new:1-0,release:5-0 / modern / all",
+    )
     p_dl.add_argument("--dest", type=str, default="data/raw", help="分片保存目录")
     p_dl.add_argument("--build-manifest", action="store_true", help="下载后构建冻结划分清单")
     p_dl.add_argument("--manifest-dir", type=str, default="data/manifests", help="清单目录")
     p_dl.add_argument("--val-count", type=int, default=3000, help="验证集指纹组数")
     p_dl.add_argument("--test-count", type=int, default=3000, help="测试集指纹组数")
     p_dl.add_argument("--seed", type=int, default=2026, help="划分随机种子")
+    p_dl.add_argument("--stratified", action="store_true", help="跨分片分层均衡抽样")
+    p_dl.add_argument(
+        "--export-parquets", action="store_true", help="导出独立 val/test_games.parquet"
+    )
     p_dl.add_argument(
         "--force-rebuild-manifest",
         action="store_true",
@@ -482,21 +661,43 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_dl.set_defaults(func=_cmd_download)
 
+    # 1.2 build-manifest
+    p_bmf = sub.add_parser("build-manifest", help="从本地分片构建冻结验证/测试划分清单")
+    p_bmf.add_argument("--data-dir", type=str, required=True, help="Parquet 分片所在目录")
+    p_bmf.add_argument("--shards", type=str, default="", help="可选：显式指定参与抽样的分片列表")
+    p_bmf.add_argument("--manifest-dir", type=str, required=True, help="清单输出目录")
+    p_bmf.add_argument("--val-count", type=int, default=1000, help="验证集指纹组数")
+    p_bmf.add_argument("--test-count", type=int, default=1000, help="测试集指纹组数")
+    p_bmf.add_argument("--seed", type=int, default=2026, help="划分随机种子")
+    p_bmf.add_argument("--stratified", action="store_true", help="跨分片分层均衡抽样")
+    p_bmf.add_argument(
+        "--export-parquets", action="store_true", help="导出独立 val/test_games.parquet"
+    )
+    p_bmf.add_argument(
+        "--force-rebuild-manifest", action="store_true", help="强制覆盖并重建已有清单"
+    )
+    p_bmf.set_defaults(func=_cmd_build_manifest)
+
     # 1.5 cache
     p_ca = sub.add_parser("cache", help="将训练集 Parquet 预解码为紧凑 zstd 缓存分片")
     p_ca.add_argument("--data-dir", type=str, required=True, help="Parquet 分片所在目录")
+    p_ca.add_argument("--shards", type=str, default="", help="可选：显式指定分片顺序")
     p_ca.add_argument("--out-dir", type=str, required=True, help="zstd 缓存输出目录")
     p_ca.add_argument(
         "--manifest-dir", type=str, default="", help="冻结划分清单目录（排除 val/test）"
     )
+    p_ca.add_argument(
+        "--feature-version", choices=["v1", "v2"], default="v1", help="特征编码版本"
+    )
     p_ca.add_argument("--chunk-size-games", type=int, default=500, help="每个缓存分片包含的对局数")
     p_ca.add_argument("--compression-level", type=int, default=3, help="zstd 压缩等级")
-    p_ca.add_argument("--num-workers", type=int, default=2, help="解码线程数")
+    p_ca.add_argument("--num-workers", type=int, default=2, help="解码进程数")
     p_ca.set_defaults(func=_cmd_cache)
 
     # 2. benchmark
     p_bm = sub.add_parser("benchmark", help="实测端到端解码与 GPU 训练绝对吞吐量")
     p_bm.add_argument("--data-dir", type=str, required=True, help="Parquet 分片所在目录")
+    p_bm.add_argument("--shards", type=str, default="", help="可选：显式指定有序训练分片列表")
     p_bm.add_argument(
         "--model-config", type=str, default="configs/model_small.yaml", help="模型配置"
     )
@@ -519,15 +720,27 @@ def build_parser() -> argparse.ArgumentParser:
     # 3. train
     p_tr = sub.add_parser("train", help="执行微块精确一次恢复的监督学习训练")
     p_tr.add_argument("--data-dir", type=str, required=True, help="Parquet 分片所在目录")
+    p_tr.add_argument("--shards", type=str, default="", help="可选：显式指定有序训练分片列表")
     p_tr.add_argument("--model-config", type=str, required=True, help="模型 YAML 配置")
     p_tr.add_argument("--train-config", type=str, required=True, help="训练 YAML 配置")
     p_tr.add_argument("--save-dir", type=str, default="checkpoints", help="存档目录")
     p_tr.add_argument("--log-dir", type=str, default="runs", help="TensorBoard 日志目录")
     p_tr.add_argument("--manifest-dir", type=str, default="", help="冻结划分清单目录（防泄漏）")
     p_tr.add_argument("--resume", type=str, default="auto", help="恢复策略 auto/none/路径")
+    p_tr.add_argument(
+        "--init-weights",
+        type=str,
+        default="",
+        help="无 latest.pt 时从指定存档仅热启动模型权重（新优化器与步数）",
+    )
     p_tr.add_argument("--device", type=str, default="auto", help="计算设备 cpu/cuda/auto")
     p_tr.add_argument("--stop-after-chunks", type=int, default=None, help="最多训练 N 个微块后停止")
-    p_tr.add_argument("--val-max-games", type=int, default=150, help="验证集抽样局数上限")
+    p_tr.add_argument(
+        "--val-max-games",
+        type=int,
+        default=None,
+        help="验证集局数上限（独立 val_games.parquet 默认全量加载）",
+    )
     p_tr.add_argument(
         "--num-workers", type=int, default=None, help="覆盖配置中的多进程解码 worker 数"
     )
@@ -538,6 +751,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--reverse-shards", action="store_true", help="倒序读取 Parquet 分片")
     p_tr.add_argument("--total-steps", type=int, default=None, help="覆盖配置中的 total_steps")
     p_tr.set_defaults(func=_cmd_train)
+
+    # 3.5 eval-val
+    p_evv = sub.add_parser("eval-val", help="在独立验证集 Parquet 上评估任意版本模型存档")
+    p_evv.add_argument("--checkpoint", type=str, required=True, help="模型存档路径")
+    p_evv.add_argument("--val-parquet", type=str, required=True, help="独立验证/测试 Parquet 路径")
+    p_evv.add_argument("--batch-size", type=int, default=1024, help="评估批大小")
+    p_evv.add_argument("--num-workers", type=int, default=4, help="解码进程数")
+    p_evv.add_argument("--max-games", type=int, default=None, help="可选：限制评估局数上限")
+    p_evv.add_argument("--value-weight", type=float, default=0.12, help="损失计算用价值权重")
+    p_evv.add_argument("--device", type=str, default="auto", help="计算设备 cpu/cuda/auto")
+    p_evv.set_defaults(func=_cmd_eval_val)
 
     # 4. eval
     p_ev = sub.add_parser("eval", help="运行同牌山四座位轮换竞技场")

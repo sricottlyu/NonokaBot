@@ -181,5 +181,12 @@ class RiichiResNet(nn.Module):
         if legal_mask is not None:
             policy_logits = policy_logits.float().masked_fill(~legal_mask, -1e9)
 
-        value_logits = self.value_head(g)
+        if self.cfg.value_dropout > 0.0:
+            # 保持与 v1 完全相同的 value_head.0 / value_head.2 权重键名
+            g_v = F.dropout(g, p=self.cfg.value_dropout, training=self.training)
+            hv = self.value_head[1](self.value_head[0](g_v))
+            hv = F.dropout(hv, p=self.cfg.value_dropout, training=self.training)
+            value_logits = self.value_head[2](hv)
+        else:
+            value_logits = self.value_head(g)
         return policy_logits, value_logits

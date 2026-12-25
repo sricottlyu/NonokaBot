@@ -174,3 +174,78 @@ def test_build_split_manifests_reuses_frozen_by_default_until_overwrite(tmp_path
     )
     assert p_over["val"].read_text(encoding="utf-8") != init_val
     assert load_manifest_id(out_dir) != init_mid
+
+
+def test_parse_shard_spec_and_stratified_export_parquets(tmp_path: Path) -> None:
+    """验证命名 24 分片解析器（含倒序与别名）及跨分片分层导出独立 val/test Parquet。"""
+    import pyarrow.parquet as pq
+    import pytest
+
+    from nonoka_bot.data.downloader import parse_shard_spec
+
+    assert parse_shard_spec("0-1") == ["tenhou-00000.parquet", "tenhou-00001.parquet"]
+    assert parse_shard_spec("15-13") == [
+        "tenhou-00015.parquet",
+        "tenhou-00014.parquet",
+        "tenhou-00013.parquet",
+    ]
+    assert parse_shard_spec("new:1-0,release:5-4") == [
+        "tenhou-new-00001.parquet",
+        "tenhou-new-00000.parquet",
+        "tenhou-release-00005.parquet",
+        "tenhou-release-00004.parquet",
+    ]
+    assert len(parse_shard_spec("modern")) == 8
+    assert len(parse_shard_spec("all")) == 24
+    with pytest.raises(ValueError, match="越界"):
+        parse_shard_spec("new:2")
+    with pytest.raises(ValueError, match="未知分片族"):
+        parse_shard_spec("bogus:0")
+
+    rows1 = [
+        {
+            "game_id": f"a_{i}",
+            "source": "nanfeng",
+            "kyoku_first": 0,
+            "aka_flag": True,
+            "events": _make_events_str("1m", dora=f"{(i % 9) + 1}m"),
+        }
+        for i in range(6)
+    ]
+    rows2 = [
+        {
+            "game_id": f"b_{i}",
+            "source": "tenhou_new",
+            "kyoku_first": 0,
+            "aka_flag": True,
+            "events": _make_events_str("2p", dora=f"{(i % 9) + 1}s"),
+        }
+        for i in range(6)
+    ]
+    s1 = tmp_path / "tenhou-00000.parquet"
+    s2 = tmp_path / "tenhou-new-00000.parquet"
+    _write_synth_parquet(s1, rows1)
+    _write_synth_parquet(s2, rows2)
+
+    out_dir = tmp_path / "manifests_v2"
+    res = build_split_manifests(
+        [s1, s2],
+        out_dir,
+        val_count=4,
+        test_count=4,
+        seed=2026,
+        stratified=True,
+        export_parquets=True,
+    )
+    val_tbl = pq.read_table(res["val_parquet"])
+    test_tbl = pq.read_table(res["test_parquet"])
+    assert val_tbl.num_rows == 4
+    assert test_tbl.num_rows == 4
+    # 分层抽样下，两个来源在验证集与测试集中各自均衡占 2 局
+    assert val_tbl.column("source").to_pylist().count("nanfeng") == 2
+    assert val_tbl.column("source").to_pylist().count("tenhou_new") == 2
+    assert test_tbl.column("source").to_pylist().count("nanfeng") == 2
+    assert test_tbl.column("source").to_pylist().count("tenhou_new") == 2
+    val_ids = set(val_tbl.column("game_id").to_pylist())
+    test_ids = set(test_tbl.column("game_id").to_pylist())
+    assert val_ids.isdisjoint(test_ids)

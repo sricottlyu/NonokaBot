@@ -66,3 +66,53 @@ def test_model_preset_shapes_and_param_counts() -> None:
             assert p_logits.shape == (2, 84)
             assert v_logits.shape == (2, 4)
             assert torch.all(p_logits[:, 10:20] <= -1e8)
+
+
+def test_v2_model_presets_and_v1_state_dict_compatibility() -> None:
+    """验证 v2 模型预设（174 通道、零 BatchNorm）以及 v1 权重对 value_dropout 的键名兼容。"""
+    x_v2 = torch.randn(2, 174, 34)
+    mask = torch.ones(2, 84, dtype=torch.bool)
+    mask[:, 5:10] = False
+
+    v2_bounds = {
+        "configs/model_v2_base.yaml": (7_000_000, 16_000_000),
+        "configs/model_v2_flagship.yaml": (28_000_000, 50_000_000),
+    }
+    for path_str, (lo, hi) in v2_bounds.items():
+        cfg = load_model_config(Path(path_str))
+        assert cfg.feature_version == "v2"
+        assert cfg.in_channels == 174
+        assert cfg.value_dropout > 0.0
+        model = RiichiResNet(cfg)
+        for mod in model.modules():
+            assert not isinstance(mod, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d))
+        n_params = sum(p.numel() for p in model.parameters())
+        assert lo <= n_params <= hi, f"{path_str}: params={n_params} not in [{lo}, {hi}]"
+        if "v2_base" in path_str:
+            p_logits, v_logits = model(x_v2, mask)
+            assert p_logits.shape == (2, 84)
+            assert v_logits.shape == (2, 4)
+            assert torch.all(p_logits[:, 5:10] <= -1e8)
+
+    # 验证旧 v1 权重（value_dropout=0.0）可直接 load_state_dict 到开启 value_dropout=0.2 的模型
+    from nonoka_bot.config import ModelConfig
+
+    cfg_v1 = ModelConfig(preset="tiny", channels=32, num_blocks=2, num_attn_layers=1, attn_heads=4)
+    cfg_drop = ModelConfig(
+        preset="tiny",
+        channels=32,
+        num_blocks=2,
+        num_attn_layers=1,
+        attn_heads=4,
+        value_dropout=0.2,
+    )
+    m_v1 = RiichiResNet(cfg_v1)
+    m_drop = RiichiResNet(cfg_drop)
+    m_drop.load_state_dict(m_v1.state_dict())
+    m_v1.eval()
+    m_drop.eval()
+    x_v1 = torch.randn(2, 146, 34)
+    p1, v1 = m_v1(x_v1, mask)
+    p2, v2 = m_drop(x_v1, mask)
+    assert torch.allclose(p1, p2)
+    assert torch.allclose(v1, v2)

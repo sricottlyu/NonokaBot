@@ -440,3 +440,34 @@ def test_cross_shard_resume_preserves_dedup_and_chunk_alignment(tmp_path: Path) 
     assert sorted(resumed_chunks.keys()) == [(1, 1)]
     assert resumed_chunks[(1, 1)] == cont_chunks[(1, 1)]
     assert {gid for gid, _ in resumed_chunks[(1, 1)]} == {"g4"}
+
+
+def test_v2_zstd_cache_and_multiprocess_parity(tmp_path: Path) -> None:
+    """验证 174 通道 v2 特征在 zstd 缓存动态反推及多进程解码下完全一致。"""
+    logs = [(f"v2mp_{s}", _record_hanchan_events(seed=80 + s)) for s in range(2)]
+    shard = tmp_path / "v2.parquet"
+    _write_games_parquet(shard, logs)
+
+    ds_seq = MahjongChunkIterableDataset(
+        [shard], chunk_size_games=2, num_workers=0, feature_version="v2"
+    )
+    samples_seq = [s for _, _, it in ds_seq.iter_chunks() for s in it]
+    assert samples_seq
+    assert all(s.features.shape == (174, 34) for s in samples_seq)
+
+    ds_mp = MahjongChunkIterableDataset(
+        [shard], chunk_size_games=2, num_workers=2, feature_version="v2"
+    )
+    ids_mp = {s.sample_id for _, _, it in ds_mp.iter_chunks() for s in it}
+    assert ids_mp == {s.sample_id for s in samples_seq}
+
+    cache_path = tmp_path / "v2_cache.zst"
+    n_written = write_compact_zstd_shard(samples_seq[:16], cache_path)
+    assert n_written == 16
+    loaded = list(CompactZstdIterableDataset([cache_path]))
+    assert len(loaded) == 16
+    for orig, got in zip(samples_seq[:16], loaded, strict=True):
+        assert got.features.shape == (174, 34)
+        assert np.array_equal(orig.features, got.features)
+        assert np.array_equal(orig.legal_mask, got.legal_mask)
+        assert orig.sample_id == got.sample_id

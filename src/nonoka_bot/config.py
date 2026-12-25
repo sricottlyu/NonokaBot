@@ -21,6 +21,8 @@ class ModelConfig:
     num_attn_layers: int = 2
     attn_heads: int = 8
     dropout: float = 0.05
+    feature_version: str = "v1"
+    value_dropout: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,8 @@ class TrainConfig:
     min_lr: float = 1e-5
     max_grad_norm: float = 1.0
     value_weight: float = 0.25
+    ema_decay: float = 0.0
+    ema_warmup: bool = True
     total_steps: int = 24000
     chunk_size_games: int = 2000
     ring_buffer_size: int = 16384

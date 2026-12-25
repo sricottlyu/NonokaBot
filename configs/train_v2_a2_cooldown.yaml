@@ -1,0 +1,20 @@
+# v2 Stage A2 Cooldown：现代局（tenhou-new + release）低学习率精调收尾
+tier: v2_a2_cooldown
+batch_size: 1024
+lr: 0.0001
+weight_decay: 0.0003
+warmup_ratio: 0.05
+min_lr: 0.000005
+max_grad_norm: 1.0
+value_weight: 0.12
+ema_decay: 0.9995
+ema_warmup: true
+total_steps: 36000
+chunk_size_games: 2000
+ring_buffer_size: 65536
+num_workers: 8
+precision: bf16
+val_interval_steps: 2000
+desync_abort_ratio: 0.01
+use_compact_cache: false
+target_samples_per_sec_min: 1500.0

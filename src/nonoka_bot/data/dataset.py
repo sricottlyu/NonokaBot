@@ -46,10 +46,10 @@ class MiniBatch:
     completed_chunk_cursor: tuple[int, int]
 
 
-def _decode_game_task(args: tuple[str, str]) -> tuple[list[TrainingSample], bool]:
-    """在线程或进程内解码单局样本（Rust 释放 GIL，多线程可高效并发）。"""
-    game_id, events_str = args
-    enc = SpatialFeatureEncoder()
+def _decode_game_task(args: tuple[str, str, str]) -> tuple[list[TrainingSample], bool]:
+    """在子进程内解码单局样本，按指定特征版本构建编码器。"""
+    game_id, events_str, feature_version = args
+    enc = SpatialFeatureEncoder(feature_version=feature_version)
     try:
         return list(iter_game_samples(events_str, enc, game_id=game_id)), False
     except ReplayDesyncError:
@@ -72,8 +72,10 @@ class MahjongChunkIterableDataset:
         min_games_for_abort: int = 10,
         num_workers: int = 0,
         decode_batch_games: int = 32,
+        feature_version: str = "v1",
     ) -> None:
         self.parquet_paths = [Path(p) for p in parquet_paths]
+        self.feature_version = str(feature_version)
         self.exclude_game_ids = set(exclude_game_ids or ())
         self.exclude_fingerprints = set(exclude_fingerprints or ())
         self.include_fingerprints = (
@@ -111,14 +113,15 @@ class MahjongChunkIterableDataset:
     ) -> list[TrainingSample]:
         samples: list[TrainingSample] = []
         if executor is not None and len(games) > 1:
-            for game_samples, failed in executor.map(_decode_game_task, games, chunksize=4):
+            tasks = [(gid, ev_str, self.feature_version) for gid, ev_str in games]
+            for game_samples, failed in executor.map(_decode_game_task, tasks, chunksize=4):
                 self.total_games_seen += 1
                 if failed:
                     self.total_desync_games += 1
                 else:
                     samples.extend(game_samples)
         else:
-            enc = SpatialFeatureEncoder()
+            enc = SpatialFeatureEncoder(feature_version=self.feature_version)
             for gid, ev_str in games:
                 self.total_games_seen += 1
                 try:

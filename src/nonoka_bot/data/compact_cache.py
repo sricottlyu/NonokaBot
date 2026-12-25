@@ -14,7 +14,7 @@ import zstandard as zstd
 from nonoka_bot.data.replay_bridge import TrainingSample
 
 CACHE_META_FILENAME = "cache_manifest.json"
-_FEAT_SHAPE = (146, 34)
+_TILE_COLS = 34
 _MASK_SHAPE = (84,)
 _HEADER_FMT = "<II"  # (num_samples, meta_json_len)
 
@@ -27,11 +27,15 @@ def write_cache_metadata(
     cache_shards: Sequence[str],
     chunk_size_games: int,
     total_samples: int,
+    feature_version: str = "v1",
+    in_channels: int = 146,
 ) -> Path:
-    """向 zstd 缓存目录写入元数据清单（含冻结划分 manifest_id），供训练前校验防泄漏。"""
+    """向 zstd 缓存目录写入元数据清单（含冻结划分 manifest_id 与特征版本），供训练前校验。"""
     meta_path = Path(out_dir) / CACHE_META_FILENAME
     payload = {
         "manifest_id": str(manifest_id),
+        "feature_version": str(feature_version),
+        "in_channels": int(in_channels),
         "source_shards": [str(s) for s in source_shards],
         "cache_shards": [str(s) for s in cache_shards],
         "chunk_size_games": int(chunk_size_games),
@@ -105,7 +109,6 @@ class CompactZstdIterableDataset:
             return
         dctx = zstd.ZstdDecompressor()
         packed_mask_cols = (_MASK_SHAPE[0] + 7) // 8
-        feat_bytes_per = _FEAT_SHAPE[0] * _FEAT_SHAPE[1] * 2
 
         with path.open("rb") as raw_fh, dctx.stream_reader(raw_fh) as fh:
             payload = fh.read()
@@ -115,9 +118,15 @@ class CompactZstdIterableDataset:
         sample_ids = json.loads(payload[off : off + meta_len].decode("utf-8"))
         off += meta_len
 
-        feats_len = n_samples * feat_bytes_per
+        # 按二进制载荷剩余字节动态反推特征通道数，同时兼容 v1(146) 与 v2(174)
+        tail_bytes = n_samples * (packed_mask_cols + 2)
+        feats_len = len(payload) - off - tail_bytes
+        bytes_per_sample = feats_len // max(n_samples, 1)
+        if feats_len <= 0 or feats_len % max(n_samples * _TILE_COLS * 2, 1) != 0:
+            raise ValueError(f"zstd 缓存分片特征字节长度非法: {path}")
+        in_channels = bytes_per_sample // (_TILE_COLS * 2)
         feats = np.frombuffer(payload[off : off + feats_len], dtype=np.float16).reshape(
-            (n_samples, *_FEAT_SHAPE)
+            (n_samples, in_channels, _TILE_COLS)
         )
         off += feats_len
 

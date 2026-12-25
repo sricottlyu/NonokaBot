@@ -45,7 +45,8 @@ class NeuralAgent:
         self.model.eval()
         self.temperature = float(temperature)
         self.rank_points = tuple(float(v) for v in rank_points)
-        self._encoder = SpatialFeatureEncoder()
+        fv = str(getattr(model.cfg, "feature_version", "v1"))
+        self._encoder = SpatialFeatureEncoder(feature_version=fv)
         self._state = IncrementalBoardState()
         self._rng = np.random.default_rng(seed)
 

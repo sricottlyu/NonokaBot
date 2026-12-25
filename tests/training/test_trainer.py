@@ -442,3 +442,102 @@ def test_resume_preserves_better_best_pt_after_mid_chunk_crash(tmp_path: Path) -
     )
     assert t_resume.restore_if_available("auto") == (0, 1)
     assert t_resume.best_val_policy_loss == pytest.approx(0.52)
+
+
+def test_ema_adamw_groups_and_load_init_weights(tmp_path: Path) -> None:
+    """验证 AdamW 参数分组（Norm/bias/pos_emb 零衰减）、EMA 持久化导出与热启动加载。"""
+    import torch
+
+    from nonoka_bot.training.trainer import ModelEMA
+
+    cfg = TrainConfig(
+        tier="ema_test",
+        batch_size=32,
+        lr=1e-3,
+        weight_decay=1e-3,
+        ema_decay=0.999,
+        ema_warmup=True,
+        total_steps=2000,
+        chunk_size_games=2,
+        ring_buffer_size=128,
+        num_workers=0,
+        precision="fp32",
+        val_interval_steps=99999,
+    )
+    shard = tmp_path / "ema.parquet"
+    _make_parquet(shard, [201, 202, 203, 204])
+    val_shard = tmp_path / "ema_val.parquet"
+    _make_parquet(val_shard, [205])
+    val_batches = list(
+        RingShuffleDataLoader(
+            MahjongChunkIterableDataset([val_shard], chunk_size_games=1),
+            batch_size=32,
+            buffer_size=64,
+            seed=1,
+        )
+    )
+
+    save_dir = tmp_path / "ema_ckpt"
+    log_dir = tmp_path / "ema_tb"
+    m1 = RiichiResNet(_tiny_model_cfg())
+    t1 = Trainer(m1, cfg, save_dir=save_dir, log_dir=log_dir, device="cpu", manifest_id="m-ema")
+    # 断言 AdamW 已拆分为带衰减与零衰减两组
+    assert len(t1.optimizer.param_groups) == 2
+    wds = sorted(g["weight_decay"] for g in t1.optimizer.param_groups)
+    assert wds == [0.0, pytest.approx(1e-3)]
+    assert t1.ema is not None
+    assert isinstance(t1.ema, ModelEMA)
+    assert t1.ema.effective_decay() < 0.999  # warmup 期衰减系数远小于目标值
+
+    ld1 = RingShuffleDataLoader(
+        MahjongChunkIterableDataset([shard], chunk_size_games=2),
+        batch_size=32,
+        buffer_size=128,
+        seed=5,
+    )
+    t1.fit(ld1, val_loader=val_batches, resume="none", stop_after_chunks=1)
+    assert t1.ema.num_updates == t1.global_step > 0
+
+    latest_ckpt = load_checkpoint(save_dir / "latest.pt")
+    assert latest_ckpt["is_ema"] is False
+    assert "ema_state" in latest_ckpt
+    assert latest_ckpt["ema_state"]["num_updates"] == t1.global_step
+
+    best_ckpt = load_checkpoint(save_dir / "best.pt")
+    assert best_ckpt["is_ema"] is True
+
+    # 恢复训练后 ema.num_updates 必须无缝续接而非清零
+    m2 = RiichiResNet(_tiny_model_cfg())
+    t2 = Trainer(m2, cfg, save_dir=save_dir, log_dir=log_dir, device="cpu", manifest_id="m-ema")
+    assert t2.restore_if_available("auto") == (0, 1)
+    assert t2.ema is not None and t2.ema.num_updates == t1.global_step
+
+    # 热启动 load_init_weights：加载权重但保持 global_step=0 且拒绝特征版本错配
+    m3 = RiichiResNet(_tiny_model_cfg())
+    t3 = Trainer(
+        m3, cfg, save_dir=tmp_path / "cd_ckpt", log_dir=tmp_path / "cd_tb", device="cpu"
+    )
+    t3.load_init_weights(save_dir / "best.pt")
+    assert t3.global_step == 0
+    assert t3.ema is not None and t3.ema.num_updates == 0
+    sample_k = next(iter(best_ckpt["model_state"].keys()))
+    assert torch.allclose(t3._raw_model.state_dict()[sample_k], best_ckpt["model_state"][sample_k])
+
+    cfg_v2_m = ModelConfig(
+        preset="tiny_v2",
+        feature_version="v2",
+        in_channels=174,
+        channels=32,
+        num_blocks=2,
+        num_attn_layers=1,
+        attn_heads=4,
+    )
+    t_mismatch = Trainer(
+        RiichiResNet(cfg_v2_m),
+        cfg,
+        save_dir=tmp_path / "mm_ckpt",
+        log_dir=tmp_path / "mm_tb",
+        device="cpu",
+    )
+    with pytest.raises(ValueError, match="特征版本"):
+        t_mismatch.load_init_weights(save_dir / "best.pt")
