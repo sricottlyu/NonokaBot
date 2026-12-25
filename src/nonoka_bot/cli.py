@@ -281,18 +281,24 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         lr=train_cfg.lr,
         weight_decay=train_cfg.weight_decay,
     )
+    target_samples = (
+        int(args.target_samples)
+        if args.target_samples is not None
+        else int(train_cfg.total_steps) * int(train_cfg.batch_size)
+    )
     report = run_throughput_benchmark(
         loader=loader,
         model=model,
         optimizer=optimizer,
         device=device,
         duration_sec=args.duration,
-        target_samples=args.target_samples,
+        target_samples=target_samples,
         max_grad_norm=train_cfg.max_grad_norm,
         precision=train_cfg.precision,
         value_weight=train_cfg.value_weight,
         compile_model=args.compile,
     )
+    report["target_samples"] = float(target_samples)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     if report["data_to_gpu_ratio"] < 0.9:
         print(
@@ -390,13 +396,15 @@ def _cmd_train(args: argparse.Namespace) -> int:
     if mdir is not None:
         val_manifest = mdir / "val_manifest.json"
         test_manifest = mdir / "test_manifest.json"
-        manifest_files = [p for p in (val_manifest, test_manifest) if p.exists()]
-        if manifest_files:
-            exclude_game_ids, exclude_fps = load_split_exclusions(manifest_files)
-            manifest_id = load_manifest_id(mdir)
-        if val_manifest.exists():
-            val_data = json.loads(val_manifest.read_text(encoding="utf-8"))
-            val_fps = {str(fp) for fp in val_data.get("fingerprints", [])}
+        if not (val_manifest.exists() and test_manifest.exists()):
+            raise FileNotFoundError(
+                f"指定的 --manifest-dir 缺少 val_manifest.json 或 test_manifest.json: {mdir}；"
+                "请先运行 `nonoka build-manifest --export-parquets` 生成冻结划分清单"
+            )
+        exclude_game_ids, exclude_fps = load_split_exclusions([val_manifest, test_manifest])
+        manifest_id = load_manifest_id(mdir)
+        val_data = json.loads(val_manifest.read_text(encoding="utf-8"))
+        val_fps = {str(fp) for fp in val_data.get("fingerprints", [])}
 
     if train_cfg.use_compact_cache:
         cache_meta = load_cache_metadata(data_dir)
@@ -705,7 +713,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--train-config", type=str, default="configs/train_tier0.yaml", help="训练配置"
     )
     p_bm.add_argument("--duration", type=float, default=60.0, help="基准时长（秒）")
-    p_bm.add_argument("--target-samples", type=int, default=100_000_000, help="目标样本总数")
+    p_bm.add_argument(
+        "--target-samples",
+        type=int,
+        default=None,
+        help="目标样本总数（留空则按 train_config.total_steps * batch_size 自动计算）",
+    )
     p_bm.add_argument("--device", type=str, default="auto", help="计算设备 cpu/cuda/auto")
     p_bm.add_argument(
         "--num-workers", type=int, default=None, help="覆盖配置中的多进程解码 worker 数"

@@ -631,3 +631,115 @@ def test_cli_build_manifest_eval_val_and_init_weights(
         )
         == 0
     )
+
+
+def test_cli_train_rejects_empty_manifest_dir_and_benchmark_auto_target_samples(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """显式传入空 --manifest-dir 必须报错拦截；benchmark 未传目标样本时自动按配置计算。"""
+    import random
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import yaml
+    from riichienv import GameRule, RiichiEnv
+
+    rng = random.Random(303)
+    env = RiichiEnv(
+        game_mode="4p-red-half",
+        rule=GameRule.default_tenhou(),
+        seed=303,
+        validate_actions=True,
+    )
+    od = env.reset()
+    while not env.done():
+        od = env.step({pid: rng.choice(obs.legal_actions()) for pid, obs in od.items()})
+
+    pq_dir = tmp_path / "pq"
+    pq_dir.mkdir()
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "game_id": "bm_auto_0",
+                    "source": "nanfeng",
+                    "kyoku_first": 0,
+                    "aka_flag": True,
+                    "events": "\n".join(json.dumps(e) for e in env.mjai_log),
+                }
+            ]
+        ),
+        pq_dir / "tenhou-00000.parquet",
+    )
+
+    m_cfg = tmp_path / "m.yaml"
+    m_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "preset": "tiny",
+                "channels": 32,
+                "num_blocks": 2,
+                "num_attn_layers": 1,
+                "attn_heads": 4,
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_cfg = tmp_path / "t.yaml"
+    t_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "tier": "bm_auto",
+                "batch_size": 16,
+                "total_steps": 50,
+                "ring_buffer_size": 32,
+                "precision": "fp32",
+                "num_workers": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    empty_manifest_dir = tmp_path / "empty_manifests"
+    empty_manifest_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="val_manifest.json"):
+        main(
+            [
+                "train",
+                "--data-dir",
+                str(pq_dir),
+                "--model-config",
+                str(m_cfg),
+                "--train-config",
+                str(t_cfg),
+                "--manifest-dir",
+                str(empty_manifest_dir),
+                "--save-dir",
+                str(tmp_path / "ckpt"),
+                "--log-dir",
+                str(tmp_path / "tb"),
+                "--device",
+                "cpu",
+            ]
+        )
+
+    capsys.readouterr()
+    rc_bm = main(
+        [
+            "benchmark",
+            "--data-dir",
+            str(pq_dir),
+            "--model-config",
+            str(m_cfg),
+            "--train-config",
+            str(t_cfg),
+            "--duration",
+            "0.5",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc_bm == 0
+    raw_out = capsys.readouterr().out.lstrip()
+    out_bm, _ = json.JSONDecoder().raw_decode(raw_out)
+    assert out_bm["target_samples"] == 800.0
