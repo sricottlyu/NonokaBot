@@ -12,7 +12,6 @@ chunk_size_games: 100
 ring_buffer_size: 4096
 num_workers: 2
 precision: fp16
-checkpoint_interval_sec: 300
 val_interval_steps: 50
 desync_abort_ratio: 0.01
 use_compact_cache: false

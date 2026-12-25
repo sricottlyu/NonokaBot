@@ -41,7 +41,6 @@ def _tiny_train_cfg() -> TrainConfig:
         ring_buffer_size=128,
         num_workers=0,
         precision="fp32",
-        checkpoint_interval_sec=99999,
         val_interval_steps=99999,
     )
 
@@ -197,7 +196,6 @@ def test_mid_chunk_stop_keeps_latest_at_boundary_and_writes_final(tmp_path: Path
         ring_buffer_size=128,
         num_workers=0,
         precision="fp32",
-        checkpoint_interval_sec=0,  # 即使定时保存间隔为 0，也绝不能在块内覆写 latest.pt
         val_interval_steps=99999,
     )
     m2 = RiichiResNet(_tiny_model_cfg())
@@ -371,7 +369,6 @@ def test_resume_rejects_mismatched_chunk_size_and_allows_legacy_ckpt(tmp_path: P
         ring_buffer_size=128,
         num_workers=0,
         precision="fp32",
-        checkpoint_interval_sec=99999,
         val_interval_steps=99999,
     )
     # chunk_size_games 不一致 -> 拒绝
@@ -413,3 +410,35 @@ def test_resume_rejects_mismatched_chunk_size_and_allows_legacy_ckpt(tmp_path: P
         shard_sequence=["tenhou-00000.parquet"],
     )
     assert t_legacy.restore_if_available("auto") == (0, 3)
+
+
+def test_resume_preserves_better_best_pt_after_mid_chunk_crash(tmp_path: Path) -> None:
+    """微块中断前已写入更优 best.pt 时，恢复后不得将 best_val_policy_loss 回滚为较差值。"""
+    save_dir = tmp_path / "best_guard_ckpt"
+    log_dir = tmp_path / "best_guard_tb"
+    t_orig = Trainer(
+        RiichiResNet(_tiny_model_cfg()),
+        _tiny_train_cfg(),
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="m-best",
+    )
+    t_orig.completed_chunk_cursor = (0, 1)
+    t_orig.best_val_policy_loss = 0.85
+    save_checkpoint_atomic(save_dir / "latest.pt", t_orig._build_checkpoint_payload())
+
+    # 模拟微块中途刷出的更优 best.pt（尚未到微块结束写入 latest.pt）
+    t_orig.best_val_policy_loss = 0.52
+    save_checkpoint_atomic(save_dir / "best.pt", t_orig._build_checkpoint_payload())
+
+    t_resume = Trainer(
+        RiichiResNet(_tiny_model_cfg()),
+        _tiny_train_cfg(),
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="m-best",
+    )
+    assert t_resume.restore_if_available("auto") == (0, 1)
+    assert t_resume.best_val_policy_loss == pytest.approx(0.52)

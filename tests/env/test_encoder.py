@@ -420,3 +420,19 @@ def test_called_tiles_not_double_counted_in_unseen_remaining() -> None:
     assert np.isclose(feat[10, 4], 1.0 / 4.0)   # 5m: 4 - (1 + 3 - 1) = 1
     assert np.isclose(feat[10, 11], 3.0 / 4.0)  # 3p: 4 - (1 + 1 - 1) = 3
     assert np.isclose(feat[10, 24], 0.0)        # 7s: 4 - (1 + 4 - 1) = 0
+
+
+def test_kakan_clears_pon_tiles_and_sets_open_kan_tiles() -> None:
+    """碰牌升级为加杠后，pon_tiles 标记必须清零，仅保留 open_kan_tiles。"""
+    state = IncrementalBoardState()
+    state.apply_event(_sample_start_kyoku())
+    state.apply_event({"type": "dahai", "actor": 0, "pai": "5m", "tsumogiri": False})
+    state.apply_event(
+        {"type": "pon", "actor": 2, "target": 0, "pai": "5m", "consumed": ["5m", "5m"]}
+    )
+    assert state.players[2].pon_tiles[4] == 1.0
+    assert state.players[2].open_kan_tiles[4] == 0.0
+
+    state.apply_event({"type": "kakan", "actor": 2, "pai": "5m", "consumed": ["5m", "5m", "5m"]})
+    assert state.players[2].pon_tiles[4] == 0.0
+    assert state.players[2].open_kan_tiles[4] == 1.0

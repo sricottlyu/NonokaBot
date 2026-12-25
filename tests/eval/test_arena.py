@@ -4,8 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from nonoka_bot.agents import RandomBaselineAgent, ShantenHeuristicAgent
+import pytest
+
+from nonoka_bot.agents import NeuralAgent, RandomBaselineAgent, ShantenHeuristicAgent
+from nonoka_bot.config import ModelConfig
 from nonoka_bot.eval import run_duplicate_wall_arena
+from nonoka_bot.models.riichi_resnet import RiichiResNet
+
+
+def _tiny_neural_agent(seed: int = 0) -> NeuralAgent:
+    cfg = ModelConfig(preset="tiny", channels=32, num_blocks=2, num_attn_layers=1, attn_heads=4)
+    return NeuralAgent(RiichiResNet(cfg), device="cpu", seed=seed)
 
 
 def test_duplicate_wall_arena_deterministic_and_saves_sample_log(tmp_path: Path) -> None:
@@ -36,3 +45,38 @@ def test_duplicate_wall_arena_deterministic_and_saves_sample_log(tmp_path: Path)
     assert 0.0 <= report1.deal_in_rate <= 1.0
     assert sample_log.exists()
     assert len(sample_log.read_text(encoding="utf-8").splitlines()) > 10
+
+
+def test_arena_rejects_shared_agent_instance_in_2v2() -> None:
+    """不同席位共享同一个有状态 NeuralAgent 时竞技场必须报错拦截。"""
+    shared = _tiny_neural_agent()
+    with pytest.raises(ValueError, match="共享"):
+        run_duplicate_wall_arena(
+            candidate_factory=lambda _s: shared,
+            opponent_factory=lambda s: RandomBaselineAgent(seed=s),
+            num_seeds=1,
+            mode="2v2",
+            base_seed=42,
+        )
+
+
+def test_neural_agent_clone_isolates_state_in_2v2() -> None:
+    """NeuralAgent.clone() 必须共享同一模型权重但隔离各席位的增量牌桌状态。"""
+    base = _tiny_neural_agent()
+    c1 = base.clone(seed=1)
+    c2 = base.clone(seed=2)
+    assert c1.model is base.model
+    assert c2.model is base.model
+    assert c1._state is not c2._state
+    assert c1._state is not base._state
+
+    report = run_duplicate_wall_arena(
+        candidate_factory=lambda s: base.clone(seed=s),
+        opponent_factory=lambda s: base.clone(seed=s),
+        num_seeds=1,
+        mode="2v2",
+        base_seed=42,
+    )
+    assert report.num_games == 2
+    assert report.mode == "2v2"
+    assert base._state.remaining_draws == 70

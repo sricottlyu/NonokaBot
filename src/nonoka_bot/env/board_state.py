@@ -215,6 +215,7 @@ class IncrementalBoardState:
             ps.meld_counts[t34] += 1
             if is_aka:
                 ps.meld_aka[t34] = 1.0
+            ps.pon_tiles[t34] = 0.0
             ps.open_kan_tiles[t34] = 1.0
             # 加杠窗口可能被他家抢杠荣和，记录目标牌与开杠者
             self.last_offered_tile = t34

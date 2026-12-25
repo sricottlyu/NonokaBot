@@ -53,6 +53,16 @@ class NeuralAgent:
         """重置内部增量牌桌状态，开始新半庄。"""
         self._state = IncrementalBoardState()
 
+    def clone(self, seed: int | None = None) -> NeuralAgent:
+        """创建共享同一只读模型权重但拥有独立牌桌状态与随机种子的新席位实例。"""
+        return NeuralAgent(
+            model=self.model,
+            device=self.device,
+            temperature=self.temperature,
+            rank_points=self.rank_points,
+            seed=0 if seed is None else int(seed),
+        )
+
     def expected_rank_score(self, rank_probs: np.ndarray) -> float:
         """根据四顺位预测概率计算期望顺位分。"""
         return float(np.dot(rank_probs, np.asarray(self.rank_points, dtype=np.float32)))

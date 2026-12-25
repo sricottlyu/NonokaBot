@@ -419,3 +419,35 @@ def test_cli_compact_cache_manifest_validation(tmp_path: Path) -> None:
         )
         == 0
     )
+
+
+def test_cli_eval_opponent_checkpoint_2v2_smoke(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """验证 nonoka eval --opponent-checkpoint --mode 2v2 可正常克隆独立席位状态运行。"""
+    cfg = ModelConfig(preset="tiny", channels=32, num_blocks=2, num_attn_layers=1, attn_heads=4)
+    model = RiichiResNet(cfg)
+    ckpt_path = tmp_path / "tiny_2v2.pt"
+    save_checkpoint_atomic(
+        ckpt_path,
+        {"model_state": model.state_dict(), "model_cfg": cfg.__dict__, "global_step": 1},
+    )
+    rc = main(
+        [
+            "eval",
+            "--checkpoint",
+            str(ckpt_path),
+            "--opponent-checkpoint",
+            str(ckpt_path),
+            "--seeds",
+            "1",
+            "--mode",
+            "2v2",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["mode"] == "2v2"
+    assert out["num_games"] == 2

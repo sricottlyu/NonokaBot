@@ -23,6 +23,7 @@ import numpy as np
 from riichienv import ActionType, GameRule, MjSoulReplay, RiichiEnv
 
 from nonoka_bot.agents.neural_agent import NeuralAgent
+from nonoka_bot.data.replay_bridge import parse_claim_response_window
 from nonoka_bot.env.action_codec import encode_action, format_action_id
 from nonoka_bot.env.board_state import IncrementalBoardState
 from nonoka_bot.env.decision_filter import is_decision_step
@@ -289,45 +290,27 @@ def analyze_replay(
             if not is_decision_step(obs):
                 continue
 
-            j = i + 1
-            if j < n and events[j].get("type") == "reach_accepted":
-                j += 1
-            if j < n and events[j].get("type") == "dora":
-                j += 1
-
-            played_id: int | None = None
-            other_claimed = False
-            while j < n:
-                rev_ev = events[j]
-                rt = rev_ev.get("type")
-                if rt in ("chi", "pon", "daiminkan"):
-                    if int(rev_ev.get("actor", -1)) == seat and et == "dahai":
-                        act = obs.select_action_from_mjai(rev_ev)
-                        played_id = encode_action(act) if act is not None else None
-                    else:
-                        other_claimed = True
-                    break
-                if rt == "hora":
-                    if int(rev_ev.get("target", -1)) == source_actor:
-                        if int(rev_ev.get("actor", -1)) == seat:
-                            act = obs.select_action_from_mjai(rev_ev)
-                            if act is None:
-                                for la in obs.legal_actions():
-                                    if la.action_type == ActionType.RON:
-                                        act = la
-                                        break
-                            played_id = encode_action(act) if act is not None else None
+            claim_events, is_triple_ron = parse_claim_response_window(
+                events, i, et, source_actor
+            )
+            my_claim = next(
+                (r for r in claim_events if int(r.get("actor", -1)) == seat),
+                None,
+            )
+            if my_claim is not None:
+                act = obs.select_action_from_mjai(my_claim)
+                if act is None and my_claim.get("type") == "hora":
+                    for la in obs.legal_actions():
+                        if la.action_type == ActionType.RON:
+                            act = la
                             break
-                        other_claimed = True
-                        j += 1
-                        continue
-                    break
-                break
-
-            if played_id is None:
-                # 排除被他家鸣牌/荣和压制的歧义 PASS，仅分析明确的自主 PASS
-                if other_claimed:
+                if act is None:
                     continue
+                played_id = encode_action(act)
+            elif claim_events or is_triple_ron:
+                # 排除被他家鸣牌/荣和压制的歧义 PASS 及三响流局中断，仅分析明确的自主 PASS
+                continue
+            else:
                 played_id = _PASS_ACTION_ID
 
             pred = agent.predict_with_state(state, obs)

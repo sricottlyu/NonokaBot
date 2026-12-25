@@ -40,7 +40,6 @@ class TrainConfig:
     ring_buffer_size: int = 16384
     num_workers: int = 4
     precision: str = "bf16"
-    checkpoint_interval_sec: int = 1200
     val_interval_steps: int = 1000
     desync_abort_ratio: float = 0.01
     use_compact_cache: bool = False

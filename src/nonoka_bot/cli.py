@@ -374,17 +374,24 @@ def _cmd_train(args: argparse.Namespace) -> int:
 def _cmd_eval(args: argparse.Namespace) -> int:
     if args.checkpoint:
         ckpt_path = Path(args.checkpoint)
-        # 复用单个推理实例权重避免重复加载磁盘存档
+        # 仅加载一次模型权重，但为每个席位克隆独立状态实例，避免 2v2 牌桌状态串扰
         shared_agent = NeuralAgent.from_checkpoint(ckpt_path, device=args.device)
 
-        def cand_factory(_seed: int) -> NeuralAgent:
-            return shared_agent
+        def cand_factory(seed: int) -> NeuralAgent:
+            return shared_agent.clone(seed=seed)
     else:
 
         def cand_factory(seed: int) -> ShantenHeuristicAgent:
             return ShantenHeuristicAgent(seed=seed)
 
-    if args.opponent == "random":
+    if args.opponent_checkpoint:
+        opp_shared = NeuralAgent.from_checkpoint(
+            Path(args.opponent_checkpoint), device=args.device
+        )
+
+        def opp_factory(seed: int) -> NeuralAgent:
+            return opp_shared.clone(seed=seed)
+    elif args.opponent == "random":
 
         def opp_factory(seed: int) -> RandomBaselineAgent:
             return RandomBaselineAgent(seed=seed)
@@ -537,6 +544,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--checkpoint", type=str, default="", help="候选模型存档（留空则测向听基线）")
     p_ev.add_argument(
         "--opponent", choices=["random", "shanten"], default="shanten", help="对手基线"
+    )
+    p_ev.add_argument(
+        "--opponent-checkpoint",
+        type=str,
+        default="",
+        help="对手模型存档路径（指定后覆盖 --opponent 基线，支持模型间 2v2/1v3 对决）",
     )
     p_ev.add_argument("--seeds", type=int, default=100, help="牌山种子数")
     p_ev.add_argument("--mode", choices=["1v3", "2v2"], default="1v3", help="对阵模式")

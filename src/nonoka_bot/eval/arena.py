@@ -137,6 +137,13 @@ def run_duplicate_wall_arena(
                     agents.append(opponent_factory(agent_seed))
                 agents[-1].reset()
 
+            if len({id(a) for a in agents}) != 4:
+                raise ValueError(
+                    "竞技场中不同席位禁止共享同一个有状态 Agent 实例"
+                    "（会导致牌桌状态重复推进污染），"
+                    "请让 factory 为每个席位返回独立实例（例如共享权重的 NeuralAgent.clone(seed)）"
+                )
+
             env = RiichiEnv(
                 game_mode="4p-red-half",
                 rule=GameRule.default_tenhou(),

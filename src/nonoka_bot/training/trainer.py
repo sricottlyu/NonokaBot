@@ -239,6 +239,17 @@ class Trainer:
         self.scheduler.load_state_dict(ckpt["scheduler_state"])
         self.global_step = int(ckpt["global_step"])
         self.best_val_policy_loss = float(ckpt["best_val_policy_loss"])
+        # 若微块中断前已写出更优的 best.pt，恢复时对齐其最优损失防止被次优结果覆盖
+        best_path = self.save_dir / "best.pt"
+        if best_path.exists() and best_path.resolve() != target_path.resolve():
+            best_ckpt = load_checkpoint(best_path, device="cpu")
+            best_mid = str(best_ckpt.get("manifest_id", ""))
+            if not (best_mid and self.manifest_id and best_mid != self.manifest_id):
+                if "best_val_policy_loss" in best_ckpt:
+                    self.best_val_policy_loss = min(
+                        self.best_val_policy_loss,
+                        float(best_ckpt["best_val_policy_loss"]),
+                    )
         cur = ckpt.get("completed_chunk_cursor", (0, 0))
         self.completed_chunk_cursor = (int(cur[0]), int(cur[1]))
         if "rng_state" in ckpt:

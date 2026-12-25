@@ -90,3 +90,47 @@ def test_analyze_replay_splits_riichi_phases_and_avoids_blunder_label(tmp_path: 
     assert md_path.exists() and json_path.exists()
     parsed = json.loads(json_text)
     assert parsed["total_decisions"] == report.total_decisions
+
+
+def test_analyzer_skips_triple_ron_sanchahou_instead_of_false_pass(tmp_path: Path) -> None:
+    """三响流局（sanchahou）中断的响应窗口不得被误判为玩家主动选了 PASS。"""
+    events = [
+        {"type": "start_game"},
+        {
+            "type": "start_kyoku",
+            "bakaze": "E",
+            "kyoku": 1,
+            "honba": 0,
+            "kyotaku": 0,
+            "oya": 0,
+            "scores": [25000, 25000, 25000, 25000],
+            "dora_marker": "9s",
+            "tehais": [
+                ["1m", "2p", "3p", "4p", "5p", "6p", "7p", "8p", "9p", "2s", "3s", "4s", "E"],
+                ["2m", "3m", "1p", "2p", "3p", "4s", "5s", "6s", "7s", "8s", "9s", "S", "S"],
+                ["2m", "3m", "4p", "5p", "6p", "1s", "2s", "3s", "5s", "6s", "7s", "W", "W"],
+                ["1m", "1m", "1p", "1p", "2p", "2p", "3p", "3p", "4p", "4p", "5p", "5p", "N"],
+            ],
+        },
+        {"type": "tsumo", "actor": 0, "pai": "N"},
+        {"type": "dahai", "actor": 0, "pai": "1m", "tsumogiri": False},
+        {"type": "ryukyoku", "reason": "sanchahou", "deltas": [0, 0, 0, 0]},
+        {"type": "end_game"},
+    ]
+    replay_path = tmp_path / "triple_ron.jsonl"
+    replay_path.write_text(
+        "\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8"
+    )
+    cfg = ModelConfig(preset="tiny", channels=32, num_blocks=2, num_attn_layers=1, attn_heads=4)
+    agent = NeuralAgent(RiichiResNet(cfg), device="cpu")
+    report = analyze_replay(
+        replay_path=replay_path,
+        seat=1,
+        agent=agent,
+        input_format="mjai",
+        rule_preset="tenhou",
+    )
+    assert all(
+        not (r.decision_phase == "claim_response" and r.played_action == "PASS")
+        for r in report.reviews
+    )

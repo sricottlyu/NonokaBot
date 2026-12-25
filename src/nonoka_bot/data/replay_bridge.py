@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -72,6 +72,42 @@ def _match_self_action(obs: Any, nxt: dict[str, Any], actor: int) -> int | None:
     return None
 
 
+def parse_claim_response_window(
+    events: Sequence[dict[str, Any]],
+    trigger_idx: int,
+    trigger_type: str,
+    source_actor: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    """解析切牌/加杠/暗杠后的响应窗口，返回 (实际鸣牌/荣和事件列表, 是否三响流局)。"""
+    n = len(events)
+    j = trigger_idx + 1
+    if j < n and events[j].get("type") == "reach_accepted":
+        j += 1
+    if j < n and events[j].get("type") == "dora":
+        j += 1
+
+    claim_events: list[dict[str, Any]] = []
+    is_triple_ron = False
+    while j < n:
+        rev = events[j]
+        rt = rev.get("type")
+        if rt in ("chi", "pon", "daiminkan"):
+            if trigger_type == "dahai":
+                claim_events.append(rev)
+            break
+        if rt == "hora":
+            if int(rev.get("target", -1)) == source_actor:
+                claim_events.append(rev)
+                j += 1
+                continue
+            break
+        reason_low = str(rev.get("reason", "")).lower()
+        if rt == "ryukyoku" and reason_low in _TRIPLE_RON_REASONS:
+            is_triple_ron = True
+        break
+    return claim_events, is_triple_ron
+
+
 def iter_game_samples(
     events_str: str,
     encoder: SpatialFeatureEncoder,
@@ -127,32 +163,9 @@ def iter_game_samples(
             # 2. 切牌 / 加杠 / 暗杠响应窗口（吃、碰、大明杠、荣和/抢杠、明确 PASS）
             if et in ("dahai", "kakan", "ankan") and i + 1 < n:
                 source_actor = int(ev["actor"])
-                j = i + 1
-                if j < n and events[j].get("type") == "reach_accepted":
-                    j += 1
-                if j < n and events[j].get("type") == "dora":
-                    j += 1
-
-                # 收集本次响应窗口内的所有实际宣言（含双响与三响流局）
-                claim_events: list[dict[str, Any]] = []
-                is_triple_ron = False
-                while j < n:
-                    rev = events[j]
-                    rt = rev.get("type")
-                    if rt in ("chi", "pon", "daiminkan"):
-                        if et == "dahai":
-                            claim_events.append(rev)
-                        break
-                    if rt == "hora":
-                        if int(rev.get("target", -1)) == source_actor:
-                            claim_events.append(rev)
-                            j += 1
-                            continue
-                        break
-                    reason_low = str(rev.get("reason", "")).lower()
-                    if rt == "ryukyoku" and reason_low in _TRIPLE_RON_REASONS:
-                        is_triple_ron = True
-                    break
+                claim_events, is_triple_ron = parse_claim_response_window(
+                    events, i, et, source_actor
+                )
 
                 if claim_events:
                     # 仅对真正鸣牌/荣和的玩家生成标签；被压制的其他可鸣牌玩家不生成歧义 PASS
