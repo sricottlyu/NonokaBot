@@ -199,6 +199,7 @@ class Trainer:
             "completed_chunk_cursor": self.completed_chunk_cursor,
             "manifest_id": self.manifest_id,
             "shard_sequence": list(self.shard_sequence),
+            "chunk_size_games": int(self.cfg.chunk_size_games),
             "rng_state": _capture_rng_state(),
         }
 
@@ -222,6 +223,16 @@ class Trainer:
             raise ValueError(
                 f"断点存档的训练分片顺序 ({ckpt_shards}) 与当前分片顺序 "
                 f"({self.shard_sequence}) 不一致，拒绝续训以防漏训或重复训练"
+            )
+        ckpt_chunk_size = ckpt.get("chunk_size_games")
+        if (
+            not self.cfg.use_compact_cache
+            and ckpt_chunk_size is not None
+            and int(ckpt_chunk_size) != int(self.cfg.chunk_size_games)
+        ):
+            raise ValueError(
+                f"断点存档的微块大小 chunk_size_games ({int(ckpt_chunk_size)}) 与当前配置 "
+                f"({int(self.cfg.chunk_size_games)}) 不一致，拒绝续训以防漏训或重复训练"
             )
         self._raw_model.load_state_dict(ckpt["model_state"])
         self.optimizer.load_state_dict(ckpt["optimizer_state"])

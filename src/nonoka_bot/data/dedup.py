@@ -35,8 +35,17 @@ def compute_deal_fingerprint(events_str: str) -> str:
     不依赖 game_id 或后续转换器序列化细节，可彻底捕获跨源同局重复。
     """
     first_start: dict[str, Any] | None = None
-    for line in events_str.splitlines():
-        line = line.strip()
+    pos = 0
+    n = len(events_str)
+    while pos < n:
+        nl = events_str.find("\n", pos)
+        if nl == -1:
+            raw_line = events_str[pos:]
+            pos = n
+        else:
+            raw_line = events_str[pos:nl]
+            pos = nl + 1
+        line = raw_line.strip()
         if not line:
             continue
         ev = json.loads(line)

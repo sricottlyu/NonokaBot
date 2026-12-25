@@ -6,15 +6,53 @@ import json
 import struct
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import zstandard as zstd
 
 from nonoka_bot.data.replay_bridge import TrainingSample
 
+CACHE_META_FILENAME = "cache_manifest.json"
 _FEAT_SHAPE = (146, 34)
 _MASK_SHAPE = (84,)
 _HEADER_FMT = "<II"  # (num_samples, meta_json_len)
+
+
+def write_cache_metadata(
+    out_dir: Path,
+    *,
+    manifest_id: str,
+    source_shards: Sequence[str],
+    cache_shards: Sequence[str],
+    chunk_size_games: int,
+    total_samples: int,
+) -> Path:
+    """向 zstd 缓存目录写入元数据清单（含冻结划分 manifest_id），供训练前校验防泄漏。"""
+    meta_path = Path(out_dir) / CACHE_META_FILENAME
+    payload = {
+        "manifest_id": str(manifest_id),
+        "source_shards": [str(s) for s in source_shards],
+        "cache_shards": [str(s) for s in cache_shards],
+        "chunk_size_games": int(chunk_size_games),
+        "total_samples": int(total_samples),
+    }
+    meta_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return meta_path
+
+
+def load_cache_metadata(cache_dir: Path) -> dict[str, Any] | None:
+    """读取 zstd 缓存目录下的元数据清单；若不存在则返回 None。"""
+    meta_path = Path(cache_dir) / CACHE_META_FILENAME
+    if not meta_path.exists():
+        return None
+    data = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"缓存元数据格式非法: {meta_path}")
+    return data
 
 
 def write_compact_zstd_shard(

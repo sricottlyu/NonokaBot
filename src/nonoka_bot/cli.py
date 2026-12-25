@@ -23,7 +23,12 @@ from nonoka_bot.agents import NeuralAgent, RandomBaselineAgent, ShantenHeuristic
 from nonoka_bot.agents import mjai_adapter as mjai_adapter_mod
 from nonoka_bot.benchmark import run_throughput_benchmark
 from nonoka_bot.config import TrainConfig, load_model_config, load_train_config
-from nonoka_bot.data.compact_cache import CompactZstdIterableDataset, write_compact_zstd_shard
+from nonoka_bot.data.compact_cache import (
+    CompactZstdIterableDataset,
+    load_cache_metadata,
+    write_cache_metadata,
+    write_compact_zstd_shard,
+)
 from nonoka_bot.data.dataset import MahjongChunkIterableDataset, RingShuffleDataLoader
 from nonoka_bot.data.dedup import build_split_manifests, load_manifest_id, load_split_exclusions
 from nonoka_bot.data.downloader import download_parquet_shards
@@ -152,13 +157,23 @@ def _cmd_cache(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     exclude_game_ids: set[str] = set()
     exclude_fps: set[str] = set()
+    manifest_id = ""
     if args.manifest_dir:
         mdir = Path(args.manifest_dir)
-        mfiles = [
-            p for p in (mdir / "val_manifest.json", mdir / "test_manifest.json") if p.exists()
-        ]
-        if mfiles:
-            exclude_game_ids, exclude_fps = load_split_exclusions(mfiles)
+        val_m = mdir / "val_manifest.json"
+        test_m = mdir / "test_manifest.json"
+        if not (val_m.exists() and test_m.exists()):
+            raise FileNotFoundError(
+                f"指定的 --manifest-dir 缺少 val_manifest.json 或 test_manifest.json: {mdir}"
+            )
+        exclude_game_ids, exclude_fps = load_split_exclusions([val_m, test_m])
+        manifest_id = load_manifest_id(mdir)
+    else:
+        print(
+            "[警告] 未传入 --manifest-dir，本次 zstd 缓存不会排除验证/测试集，"
+            "后续不可直接用于 `nonoka train --manifest-dir`。",
+            flush=True,
+        )
     ds = MahjongChunkIterableDataset(
         parquet_paths=parquets,
         exclude_game_ids=exclude_game_ids,
@@ -167,15 +182,26 @@ def _cmd_cache(args: argparse.Namespace) -> int:
         num_workers=args.num_workers,
     )
     total_samples = 0
-    shard_count = 0
+    cache_shard_names: list[str] = []
     for shard_idx, chunk_idx, sample_iter in ds.iter_chunks():
         out_path = out_dir / f"cache-{shard_idx:05d}-{chunk_idx:05d}.zst"
         n_written = write_compact_zstd_shard(
             sample_iter, out_path, compression_level=args.compression_level
         )
         total_samples += n_written
-        shard_count += 1
-    print(f"已生成 {shard_count} 个 zstd 缓存分片（共 {total_samples} 条样本）-> {out_dir}")
+        cache_shard_names.append(out_path.name)
+    write_cache_metadata(
+        out_dir,
+        manifest_id=manifest_id,
+        source_shards=[p.name for p in parquets],
+        cache_shards=cache_shard_names,
+        chunk_size_games=args.chunk_size_games,
+        total_samples=total_samples,
+    )
+    print(
+        f"已生成 {len(cache_shard_names)} 个 zstd 缓存分片（共 {total_samples} 条样本，"
+        f"manifest_id={manifest_id or 'none'}）-> {out_dir}"
+    )
     return 0
 
 
@@ -250,6 +276,30 @@ def _cmd_train(args: argparse.Namespace) -> int:
         if val_manifest.exists():
             val_data = json.loads(val_manifest.read_text(encoding="utf-8"))
             val_fps = {str(fp) for fp in val_data.get("fingerprints", [])}
+
+    if train_cfg.use_compact_cache:
+        cache_meta = load_cache_metadata(data_dir)
+        cache_mid = str(cache_meta.get("manifest_id", "")) if cache_meta else ""
+        if manifest_id:
+            if cache_meta is None:
+                raise ValueError(
+                    f"使用 zstd 缓存训练且指定了 --manifest-dir (manifest_id={manifest_id})，"
+                    f"但 {data_dir} 缺少 cache_manifest.json，无法确认已排除验证/测试集；"
+                    "请携带 --manifest-dir 重新运行 `nonoka cache`"
+                )
+            if not cache_mid:
+                raise ValueError(
+                    "该 zstd 缓存构建时未传入冻结划分清单（manifest_id 为空），"
+                    "可能混入验证/测试对局，拒绝用于训练；"
+                    "请携带 --manifest-dir 重新运行 `nonoka cache`"
+                )
+            if cache_mid != manifest_id:
+                raise ValueError(
+                    f"zstd 缓存的 manifest_id ({cache_mid}) 与当前划分清单 ({manifest_id}) "
+                    "不一致，拒绝训练以防验证/测试集泄漏"
+                )
+        elif cache_mid:
+            manifest_id = cache_mid
 
     train_shard_paths = _resolve_training_shard_paths(
         data_dir,

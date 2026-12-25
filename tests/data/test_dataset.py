@@ -396,3 +396,47 @@ def test_ring_shuffle_prefetch_matches_sync_and_clean_early_exit(tmp_path: Path)
             early_cursor = b.completed_chunk_cursor
             break
     assert early_cursor == (0, 1)
+
+
+def test_cross_shard_resume_preserves_dedup_and_chunk_alignment(tmp_path: Path) -> None:
+    """跨分片续训时必须预热前置分片指纹，确保跨分片重复局不重复训练且块游标精确对齐。"""
+    logs = [_record_hanchan_events(seed=60 + i) for i in range(5)]
+    log0, log1, log2, log3, log4 = logs
+
+    shard0 = tmp_path / "shard0.parquet"
+    shard1 = tmp_path / "shard1.parquet"
+    _write_games_parquet(shard0, [("g0", log0), ("g1", log1)])
+    # 在微块 (1, 1) 边界前后均埋入跨分片同局异 ID 重复牌谱
+    _write_games_parquet(
+        shard1,
+        [
+            ("g0_dup", log0),
+            ("g2", log2),
+            ("g3", log3),
+            ("g1_dup", log1),
+            ("g4", log4),
+        ],
+    )
+
+    ds_cont = MahjongChunkIterableDataset([shard0, shard1], chunk_size_games=2, start_chunk=(0, 0))
+    cont_chunks: dict[tuple[int, int], set[tuple[str, int]]] = {}
+    all_cont_gids: set[str] = set()
+    for shard_idx, chunk_idx, sample_iter in ds_cont.iter_chunks():
+        sids = {s.sample_id for s in sample_iter}
+        cont_chunks[(shard_idx, chunk_idx)] = sids
+        all_cont_gids.update(gid for gid, _ in sids)
+
+    assert sorted(cont_chunks.keys()) == [(0, 0), (1, 0), (1, 1)]
+    assert all_cont_gids == {"g0", "g1", "g2", "g3", "g4"}
+    assert {gid for gid, _ in cont_chunks[(1, 1)]} == {"g4"}
+
+    ds_resumed = MahjongChunkIterableDataset(
+        [shard0, shard1], chunk_size_games=2, start_chunk=(1, 1)
+    )
+    resumed_chunks = {
+        (shard_idx, chunk_idx): {s.sample_id for s in sample_iter}
+        for shard_idx, chunk_idx, sample_iter in ds_resumed.iter_chunks()
+    }
+    assert sorted(resumed_chunks.keys()) == [(1, 1)]
+    assert resumed_chunks[(1, 1)] == cont_chunks[(1, 1)]
+    assert {gid for gid, _ in resumed_chunks[(1, 1)]} == {"g4"}

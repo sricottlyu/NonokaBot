@@ -343,3 +343,73 @@ def test_resume_rejects_mismatched_shard_sequence_and_allows_legacy_ckpt(tmp_pat
         shard_sequence=["tenhou-00015.parquet", "tenhou-00014.parquet"],
     )
     assert t_legacy.restore_if_available("auto") == (0, 3)
+
+
+def test_resume_rejects_mismatched_chunk_size_and_allows_legacy_ckpt(tmp_path: Path) -> None:
+    """续训时若 chunk_size_games 变化必须报错拦截；兼容无该字段的旧存档。"""
+    save_dir = tmp_path / "chunk_ckpt"
+    log_dir = tmp_path / "chunk_tb"
+    base_cfg = _tiny_train_cfg()  # chunk_size_games=2
+    t_orig = Trainer(
+        RiichiResNet(_tiny_model_cfg()),
+        base_cfg,
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="m-chunk",
+        shard_sequence=["tenhou-00000.parquet"],
+    )
+    t_orig.completed_chunk_cursor = (0, 3)
+    save_checkpoint_atomic(save_dir / "latest.pt", t_orig._build_checkpoint_payload())
+
+    diff_cfg = TrainConfig(
+        tier="test",
+        batch_size=32,
+        lr=1e-3,
+        total_steps=2000,
+        chunk_size_games=4,
+        ring_buffer_size=128,
+        num_workers=0,
+        precision="fp32",
+        checkpoint_interval_sec=99999,
+        val_interval_steps=99999,
+    )
+    # chunk_size_games 不一致 -> 拒绝
+    t_bad = Trainer(
+        RiichiResNet(_tiny_model_cfg()),
+        diff_cfg,
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="m-chunk",
+        shard_sequence=["tenhou-00000.parquet"],
+    )
+    with pytest.raises(ValueError, match="chunk_size_games"):
+        t_bad.restore_if_available("auto")
+
+    # chunk_size_games 一致 -> 正常恢复
+    t_ok = Trainer(
+        RiichiResNet(_tiny_model_cfg()),
+        base_cfg,
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="m-chunk",
+        shard_sequence=["tenhou-00000.parquet"],
+    )
+    assert t_ok.restore_if_available("auto") == (0, 3)
+
+    # 兼容缺少 chunk_size_games 字段的旧存档
+    legacy_payload = t_orig._build_checkpoint_payload()
+    legacy_payload.pop("chunk_size_games", None)
+    save_checkpoint_atomic(save_dir / "latest.pt", legacy_payload)
+    t_legacy = Trainer(
+        RiichiResNet(_tiny_model_cfg()),
+        diff_cfg,
+        save_dir=save_dir,
+        log_dir=log_dir,
+        device="cpu",
+        manifest_id="m-chunk",
+        shard_sequence=["tenhou-00000.parquet"],
+    )
+    assert t_legacy.restore_if_available("auto") == (0, 3)

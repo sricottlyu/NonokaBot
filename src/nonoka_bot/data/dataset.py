@@ -139,6 +139,35 @@ class MahjongChunkIterableDataset:
             sub_games = games[start : start + step]
             yield from self._decode_chunk(sub_games, executor=executor)
 
+    def _warmup_seen_fingerprints(self, pq_path: Path, seen_fps: set[str]) -> None:
+        """跨分片续训时轻量扫描前置分片的发牌指纹，防止跨分片重复局在恢复后被再次训练。"""
+        pf = pq.ParquetFile(pq_path)
+        for batch in pf.iter_batches(
+            batch_size=512,
+            columns=["game_id", "source", "kyoku_first", "aka_flag", "events"],
+        ):
+            gids = batch.column("game_id").to_pylist()
+            srcs = batch.column("source").to_pylist()
+            kfs = batch.column("kyoku_first").to_pylist()
+            akas = batch.column("aka_flag").to_pylist()
+            evs = batch.column("events").to_pylist()
+            for gid, src, kf, aka, ev_str in zip(gids, srcs, kfs, akas, evs, strict=True):
+                if str(gid) in self.exclude_game_ids:
+                    continue
+                rec = {"source": src, "kyoku_first": kf, "aka_flag": aka}
+                if not is_valid_game_record(rec):
+                    continue
+                try:
+                    fp = compute_deal_fingerprint(ev_str)
+                except ValueError:
+                    continue
+                if (
+                    self.include_fingerprints is not None
+                    and fp not in self.include_fingerprints
+                ):
+                    continue
+                seen_fps.add(fp)
+
     def iter_chunks(self) -> Iterator[tuple[int, int, Iterator[TrainingSample]]]:
         """依次产出 (shard_idx, chunk_idx, sample_iter)，跨微块复用持久进程池。"""
         seen_fps: set[str] = set(self.exclude_fingerprints)
@@ -158,6 +187,7 @@ class MahjongChunkIterableDataset:
 
             for shard_idx, pq_path in enumerate(self.parquet_paths):
                 if shard_idx < start_shard:
+                    self._warmup_seen_fingerprints(pq_path, seen_fps)
                     continue
                 pf = pq.ParquetFile(pq_path)
                 chunk_idx = 0
